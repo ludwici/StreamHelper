@@ -8,7 +8,7 @@ android {
         minSdk 29
         targetSdk 35
         versionCode = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
-        versionName '0.2.0'
+        versionName '0.2.1'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -30,7 +30,6 @@ android {
 }
 
 dependencies {
-    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
     implementation 'com.google.zxing:core:3.5.3'
     testImplementation 'junit:junit:4.13.2'
 }

@@ -6,15 +6,15 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.os.*;
-import com.google.zxing.integration.android.IntentIntegrator;
-import com.google.zxing.integration.android.IntentResult;
 import android.view.*;
 import android.widget.*;
 
 public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout panel;
+    private static final int SCAN_REQUEST = 2;
     private String scanned;
+    private boolean scanPending;
     private TextView status;
     private Button connect;
     private Spinner quality, fps;
@@ -103,7 +103,7 @@ public class MainActivity extends Activity {
             if (StreamService.running) {
                 stopService(new Intent(this, StreamService.class));
             } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(Build.VERSION.SDK_INT >= 33 ? new String[]{Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS} : new String[]{Manifest.permission.CAMERA}, 1);
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
             } else {
                 scan();
             }
@@ -133,34 +133,77 @@ public class MainActivity extends Activity {
     }
 
     private void scan() {
-        new IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-                .setPrompt("Наведи камеру на QR-код в StreamHelper на ПК")
-                .setBeepEnabled(false).setBarcodeImageEnabled(false).initiateScan();
+        try {
+            startActivityForResult(new Intent(this, QrScannerActivity.class), SCAN_REQUEST);
+        } catch (RuntimeException e) {
+            android.util.Log.e("StreamHelper", "Cannot open QR scanner", e);
+            Toast.makeText(this, "Не удалось открыть сканер", Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        IntentResult result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
-        if (result == null) {
-            super.onActivityResult(requestCode, resultCode, data);
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != SCAN_REQUEST || resultCode != RESULT_OK || data == null) {
             return;
         }
-        if (result.getContents() != null) {
-            try {
-                new Pairing(result.getContents());
-                scanned = result.getContents();
-            } catch (IllegalArgumentException e) {
-                Toast.makeText(this, "Нужен QR-код из StreamHelper 0.2 на ПК", Toast.LENGTH_LONG).show();
-            }
+        try {
+            String value = data.getStringExtra(QrScannerActivity.RESULT);
+            new Pairing(value);
+            scanned = value;
+        } catch (IllegalArgumentException e) {
+            Toast.makeText(this, "Нужен QR-код из StreamHelper на ПК", Toast.LENGTH_LONG).show();
         }
     }
 
     @Override
     public void onRequestPermissionsResult(int id, String[] permissions, int[] results) {
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+        super.onRequestPermissionsResult(id, permissions, results);
+        if (id == 1) {
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                scanPending = true;
+                ui.post(this::openPendingScanner);
+            } else {
+                Toast.makeText(this, "Нужен доступ к камере", Toast.LENGTH_LONG).show();
+            }
+        } else if (id == 3) {
+            ui.post(this::startPendingStream);
+        }
+    }
+
+    private void openPendingScanner() {
+        if (scanPending && hasWindowFocus() && !isFinishing()) {
+            scanPending = false;
             scan();
-        } else {
-            Toast.makeText(this, "Нужен доступ к камере", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void startPendingStream() {
+        if (scanned == null || !hasWindowFocus() || StreamService.running || isFinishing()) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                && !getPreferences(0).getBoolean("notificationAsked", false)) {
+            getPreferences(0).edit().putBoolean("notificationAsked", true).apply();
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 3);
+            return;
+        }
+        String value = scanned;
+        scanned = null;
+        try {
+            startForegroundService(new Intent(this, StreamService.class).putExtra("pair", value).putExtra("mode", mode()));
+        } catch (RuntimeException e) {
+            android.util.Log.e("StreamHelper", "Cannot start stream", e);
+            Toast.makeText(this, "Не удалось запустить трансляцию: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) {
+            openPendingScanner();
+            startPendingStream();
         }
     }
 
@@ -186,10 +229,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (scanned != null && !StreamService.running) {
-            startForegroundService(new Intent(this, StreamService.class).putExtra("pair", scanned).putExtra("mode", mode()));
-        }
-        scanned = null;
+        ui.post(this::openPendingScanner);
+        ui.post(this::startPendingStream);
         refresh.run();
     }
 
