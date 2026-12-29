@@ -26,6 +26,7 @@ def wait_node(predicate, timeout=50):
         except (subprocess.CalledProcessError, ET.ParseError):
             pass
         time.sleep(1)
+    print(adb("shell", "cat", "/sdcard/streamhelper.xml"))
     raise RuntimeError("Timed out waiting for scanner UI")
 
 def tap(node):
@@ -39,7 +40,7 @@ try:
     tap(wait_node(lambda a: a.get("text") == "Сканировать QR-код"))
     tap(wait_node(lambda a: a.get("resource-id", "").endswith("permission_allow_foreground_only_button")))
     wait_node(lambda a: a.get("content-desc") == "Камера QR-сканера активна")
-    tap(wait_node(lambda a: a.get("text") == "Отмена"))
+    tap(wait_node(lambda a: a.get("text", "").casefold() == "отмена"))
     tap(wait_node(lambda a: a.get("text") == "Сканировать QR-код"))
     wait_node(lambda a: a.get("content-desc") == "Камера QR-сканера активна")
     print("APK installed, permission granted, scanner opened, camera frames arrived, reopened successfully")
