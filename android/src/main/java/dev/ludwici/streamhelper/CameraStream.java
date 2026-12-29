@@ -54,6 +54,13 @@ final class CameraStream implements AutoCloseable {
                     best = r;
                 }
             }
+            if (best == null && fps == 15) {
+                for (Range<Integer> r : c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)) {
+                    if (r.contains(fps) && (best == null || r.getUpper() < best.getUpper())) {
+                        best = r;
+                    }
+                }
+            }
             if (best == null) {
                 continue;
             }
@@ -120,6 +127,7 @@ final class CameraStream implements AutoCloseable {
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(900000, w * h * fps / 7));
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        f.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps);
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         f.setInteger(MediaFormat.KEY_PRIORITY, 0);

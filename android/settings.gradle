@@ -6,3 +6,9 @@ pluginManagement {
     }
 }
 rootProject.name = 'StreamHelper'
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}

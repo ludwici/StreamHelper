@@ -128,6 +128,7 @@ public class MainActivity extends Activity {
         select(StreamService.mode);
         button("Применить параметры", v -> {
             if (StreamService.running) {
+                shown = -1;
                 startService(new Intent(this, StreamService.class).setAction("apply").putExtra("mode", mode()));
             } else {
                 Toast.makeText(this, "Параметры применятся при подключении", Toast.LENGTH_SHORT).show();
