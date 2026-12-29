@@ -17,6 +17,7 @@ static std::shared_ptr<Frame> latest;
 static std::array<std::shared_ptr<Frame>, 5> pool;
 static std::atomic<ULONGLONG> last_reader{0};
 static std::atomic<int> last_transport{0};
+static std::atomic<bool> compatibility{false};
 static ULONGLONG published;
 static std::once_flag start_once;
 
@@ -45,7 +46,10 @@ extern "C" void frame_clear() {
     std::lock_guard<std::mutex> lock(frame_lock);
     latest.reset();
 }
-static void server() {
+extern "C" void frame_compatibility(int enabled) {
+    compatibility.store(enabled != 0);
+}
+static void server(bool legacy) {
     // Only the desktop user and Windows camera services can read the local pipe.
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
@@ -68,9 +72,10 @@ static void server() {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return;
     SECURITY_ATTRIBUTES sa{sizeof(sa),sd,FALSE};
-    HANDLE pipe = CreateNamedPipeW(frame_pipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+    HANDLE pipe = CreateNamedPipeW(legacy ? legacy_pipe : frame_pipe,
+        (legacy ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_DUPLEX) | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
-        4, 65536, 4096, 0, &sa);
+        4, legacy ? max_frame + sizeof(FrameHeader) : 65536, legacy ? 0 : 4096, 0, &sa);
     LocalFree(sd);
     if (pipe == INVALID_HANDLE_VALUE) return;
     for (;;) {
@@ -87,9 +92,22 @@ static void server() {
             }
         }
         CloseHandle(ov.hEvent);
-        if (connected) {
+        if (connected && legacy) {
+            std::shared_ptr<Frame> f;
+            {
+                std::lock_guard<std::mutex> lock(frame_lock);
+                if (GetTickCount64() - published < 2500) f = latest;
+            }
+            FrameHeader header = f ? f->header : FrameHeader{};
+            last_transport.store(2);
+            last_reader.store(GetTickCount64());
+            if (pipe_io(pipe, &header, sizeof(header), true) && f)
+                pipe_io(pipe, f->pixels.data(), DWORD(f->pixels.size()), true);
+            FlushFileBuffers(pipe);
+        } else if (connected) {
             FrameRequest request{};
-            if (pipe_io(pipe, &identity, sizeof(identity), true) &&
+            BrokerIdentity hello = compatibility.load() ? BrokerIdentity{} : identity;
+            if (pipe_io(pipe, &hello, sizeof(hello), true) &&
                 pipe_io(pipe, &request, sizeof(request), false)) {
                 std::shared_ptr<Frame> f;
                 {
@@ -98,7 +116,7 @@ static void server() {
                 }
                 request.mapping[_countof(request.mapping)-1] = 0;
                 FrameResponse response{f ? f->header : FrameHeader{}, 0};
-                if (f && valid_mapping(request.mapping)) {
+                if (f && !compatibility.load() && valid_mapping(request.mapping)) {
                     HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, request.mapping);
                     if (mapping) {
                         void* view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, max_frame);
@@ -126,7 +144,10 @@ extern "C" int frame_transport() {
 }
 extern "C" void frame_start() {
     std::call_once(start_once, [] {
-        for (int i = 0; i < 3; ++i) std::thread(server).detach();
+        for (int i = 0; i < 3; ++i) {
+            std::thread(server, false).detach();
+            std::thread(server, true).detach();
+        }
     });
 }
 
@@ -150,13 +171,17 @@ extern "C" int frame_test() {
     const uint8_t* pixels = nullptr;
     for (int i = 0; i < 30 && !pixels; ++i) {
         Sleep(10);
-        pixels = reader.read(h);
+        pixels = reader.read(h, true, false);
     }
     if (!pixels || !reader.used_shared_memory() || h.width != 2 || h.height != 4 ||
         memcmp(pixels, src, sizeof(src))) return 3;
     // The compatibility path must still work if shared memory is unavailable.
     pixels = reader.read(h, false);
     if (!pixels || reader.used_shared_memory() || memcmp(pixels, src, sizeof(src))) return 4;
+    frame_compatibility(1);
+    pixels = reader.read(h, true, false);
+    frame_compatibility(0);
+    if (!pixels || reader.used_shared_memory() || memcmp(pixels, src, sizeof(src))) return 6;
     frame_clear();
     return 0;
 }
@@ -208,7 +233,9 @@ static HRESULT check_source() {
     SOURCE_CHECK(hr);
     evt.Reset();
     SOURCE_CHECK(stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt));
-    for (const FrameHeader h : {FrameHeader{640,480},FrameHeader{480,640},FrameHeader{1920,1080}}) {
+    int index = 0;
+    for (const FrameHeader h : {FrameHeader{640,480},FrameHeader{480,640},FrameHeader{1920,1080},
+        FrameHeader{640,480},FrameHeader{480,640},FrameHeader{1920,1080}}) {
         std::vector<uint8_t> input(h.width*h.height*3/2, 128);
         memset(input.data(), 80, h.width*h.height);
         frame_publish(input.data(), h.width, h.height);
@@ -232,7 +259,7 @@ static HRESULT check_source() {
         SOURCE_CHECK(buffer->Lock(&data, nullptr, nullptr));
         auto center = data[540*1920+960];
         SOURCE_CHECK(buffer->Unlock());
-        if (center != 80 || frame_transport() != 1) return E_FAIL;
+        if (center != 80 || frame_transport() != (++index <= 5 ? 2 : 1)) return E_FAIL;
     }
     frame_clear();
     SOURCE_CHECK(source->Stop());

@@ -77,6 +77,7 @@ method("MediaStream.cpp", "HRESULT MediaStream::Start", "HRESULT MediaStream::St
         _duration = 10000000LL*den/num;
     }
     _next = 0;
+    _reader.restart();
     RETURN_IF_FAILED(_queue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, nullptr));
     _state = MF_STREAM_STATE_RUNNING;
     return S_OK;

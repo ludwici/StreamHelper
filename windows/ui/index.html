@@ -26,6 +26,21 @@
       <input type="range" id="scale" min="30" max="100" value="85" step="5">
       <output id="scale-value" for="scale">85%</output>
     </div>
+    <details id="image-panel" open>
+      <summary>Настройки изображения</summary>
+      <div class="image-grid">
+        <label class="image-slider" for="brightness">Яркость <output id="brightness-value">0</output><input id="brightness" type="range" min="-50" max="50" value="0"></label>
+        <label class="image-slider" for="contrast">Контрастность <output id="contrast-value">0</output><input id="contrast" type="range" min="-50" max="50" value="0"></label>
+        <label class="image-slider" for="saturation">Насыщенность <output id="saturation-value">0</output><input id="saturation" type="range" min="-100" max="100" value="0"></label>
+        <label class="image-slider" for="gamma">Гамма <output id="gamma-value">0</output><input id="gamma" type="range" min="-50" max="50" value="0"></label>
+        <label class="image-slider" for="temperature">Температура цвета <output id="temperature-value">0</output><input id="temperature" type="range" min="-50" max="50" value="0"></label>
+        <label class="image-slider" for="tint">Оттенок <output id="tint-value">0</output><input id="tint" type="range" min="-50" max="50" value="0"></label>
+      </div>
+      <div class="image-actions">
+        <label><input id="mirror" type="checkbox"> Отразить по горизонтали</label>
+        <button id="reset-image" type="button">Сбросить</button>
+      </div>
+    </details>
   </article>
 </section>
 <aside hidden>
@@ -38,7 +53,7 @@
   </fieldset>
   <p id="mode-hint"></p>
   <p id="notice" role="status"></p>
-  <p id="transport" role="status"></p>
+  <label class="compatibility"><input id="compatibility" type="checkbox"> Режим совместимости</label>
   <button id="stop">Отключить телефон</button>
 </aside>
 </main>

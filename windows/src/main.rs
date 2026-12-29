@@ -2,6 +2,8 @@
 
 use anyhow::{ensure, Result};
 mod pairing;
+mod image;
+use image::{ImageCorrection, ImageSettings};
 use pairing::pairing;
 use rand::Rng;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -20,7 +22,7 @@ extern "C" {
     fn frame_start();
     fn frame_publish(pixels: *const u8, width: u32, height: u32);
     fn frame_clear();
-    fn frame_transport() -> i32;
+    fn frame_compatibility(enabled: i32);
     #[cfg(test)]
     fn frame_test() -> i32;
     #[cfg(test)]
@@ -56,7 +58,6 @@ struct Info {
     available: u32,
     applying: bool,
     notice: String,
-    transport: i32,
 }
 #[derive(Default)]
 struct Session {
@@ -65,14 +66,13 @@ struct Session {
     stop: bool,
     preview: bool,
     pixels: Vec<u8>,
+    image: ImageSettings,
 }
 type Shared = Arc<Mutex<Session>>;
 
 #[tauri::command]
 fn status(state: tauri::State<Shared>) -> Info {
-    let mut info = state.lock().unwrap().info.clone();
-    info.transport = unsafe { frame_transport() };
-    info
+    state.lock().unwrap().info.clone()
 }
 #[tauri::command]
 fn apply(state: tauri::State<Shared>, mode: i32) {
@@ -82,6 +82,14 @@ fn apply(state: tauri::State<Shared>, mode: i32) {
         s.info.applying = true;
         s.info.notice.clear();
     }
+}
+#[tauri::command]
+fn set_image(state: tauri::State<Shared>, settings: ImageSettings) {
+    state.lock().unwrap().image = settings.clamped();
+}
+#[tauri::command]
+fn set_compatibility(enabled: bool) {
+    unsafe { frame_compatibility(i32::from(enabled)); }
 }
 #[tauri::command]
 fn disconnect(state: tauri::State<Shared>) {
@@ -218,6 +226,7 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
     let mut output_dims = (0, 0);
     let mut rotation = 0;
     let mut rotated = Vec::new();
+    let mut correction = ImageCorrection::default();
     let mut bgr = Vec::new();
     let mut small = Vec::new();
     let mut preview_jpeg = Vec::new();
@@ -333,14 +342,16 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
             mark = Instant::now();
         }
         let draw = s.preview && s.pixels.is_empty() && last.elapsed() >= Duration::from_millis(90);
+        correction.update(s.image);
         drop(s);
         let planes = if rotation == 0 {
-            &decoder.1
+            &mut decoder.1
         } else {
             rotate_i420(&decoder.1, &mut rotated, w, h, rotation);
-            &rotated
+            &mut rotated
         };
         let (w,h) = output_dims;
+        correction.apply(planes,w,h);
         unsafe { frame_publish(planes.as_ptr(), w as u32, h as u32); }
         if !draw {
             continue;
@@ -369,7 +380,9 @@ fn serve(state: &Shared) -> Result<()> {
         let interfaces = if_addrs::get_if_addrs()?;
         {
             let mut s = state.lock().unwrap();
+            let image = s.image;
             *s = Session::default();
+            s.image = image;
             s.info.ips = interfaces.iter().filter_map(|i| match i.ip() {
                 std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip.to_string()),
                 _ => None,
@@ -405,7 +418,7 @@ fn main() {
         }
     });
     tauri::Builder::default().manage(state)
-        .invoke_handler(tauri::generate_handler![status, apply, disconnect, preview])
+        .invoke_handler(tauri::generate_handler![status, apply, set_image, set_compatibility, disconnect, preview])
         .run(tauri::generate_context!()).expect("StreamHelper");
 }
 

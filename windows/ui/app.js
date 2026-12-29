@@ -133,7 +133,6 @@ async function poll() {
   }
   fieldset.disabled = mode===null || s.applying || pending
   el('notice').textContent = s.notice
-  el('transport').textContent = ['Камера не используется', 'Локальный вывод: общая память', 'Локальный вывод: резервный IPC'][s.transport] ?? ''
   if (mode!==null) {
     const [w,h]=[[640,480],[1280,720],[1920,1080]][Math.floor(mode%18/6)]
     el('stats').textContent = (mode>=18?h+' × '+w:w+' × '+h)+' · '+s.fps+' FPS'
@@ -141,3 +140,55 @@ async function poll() {
   setTimeout(poll,300)
 }
 poll()
+const imageFields = ['brightness','contrast','saturation','gamma','temperature','tint']
+let imagePending = false
+let imageSending = false
+let savedImage = {}
+try { savedImage = JSON.parse(localStorage.getItem('streamhelper.image') || '{}') || {} } catch (_) {}
+for (const name of imageFields) {
+  const input = el(name)
+  if (Number.isFinite(savedImage[name])) input.value = savedImage[name]
+  input.oninput = updateImage
+}
+el('mirror').checked = savedImage.mirror === true
+el('mirror').onchange = updateImage
+function readImage() {
+  const settings = Object.fromEntries(imageFields.map(name => [name, Number(el(name).value)]))
+  settings.mirror = el('mirror').checked
+  return settings
+}
+async function sendImage() {
+  if (imageSending) return
+  imageSending = true
+  try {
+    while (imagePending) {
+      imagePending = false
+      await invoke('set_image', {settings:readImage()})
+    }
+  } finally {
+    imageSending = false
+  }
+}
+function updateImage() {
+  const settings = readImage()
+  for (const name of imageFields) {
+    el(name+'-value').textContent = settings[name] > 0 ? '+'+settings[name] : settings[name]
+  }
+  try { localStorage.setItem('streamhelper.image', JSON.stringify(settings)) } catch (_) {}
+  imagePending = true
+  void sendImage()
+}
+el('reset-image').onclick = () => {
+  for (const name of imageFields) el(name).value = '0'
+  el('mirror').checked = false
+  updateImage()
+}
+try { el('compatibility').checked = localStorage.getItem('streamhelper.compatibility') === '1' } catch (_) {}
+function updateCompatibility() {
+  const enabled = el('compatibility').checked
+  try { localStorage.setItem('streamhelper.compatibility', enabled ? '1' : '0') } catch (_) {}
+  invoke('set_compatibility', {enabled})
+}
+el('compatibility').onchange = updateCompatibility
+updateImage()
+updateCompatibility()

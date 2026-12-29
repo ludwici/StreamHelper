@@ -15,6 +15,7 @@
 #pragma comment(lib, "ole32.lib")
 
 inline constexpr wchar_t frame_pipe[] = L"\\\\.\\pipe\\StreamHelper.Frame.v2";
+inline constexpr wchar_t legacy_pipe[] = L"\\\\.\\pipe\\StreamHelper.Frame.v1";
 inline constexpr uint32_t max_frame = 1920 * 1080 * 3 / 2;
 struct FrameHeader { uint32_t width, height; };
 inline bool valid_frame(FrameHeader h) {
@@ -73,6 +74,8 @@ class FrameReader {
     FrameRequest request{};
     std::vector<uint8_t> fallback;
     bool shared = false;
+    unsigned startup_frames = 0;
+    ULONGLONG retry_shared_at = 0;
 
     void reset() {
         if (view) UnmapViewOfFile(view);
@@ -119,6 +122,22 @@ class FrameReader {
         LocalFree(sd);
     }
 
+    const uint8_t* read_legacy(FrameHeader& h) {
+        shared = false;
+        h = {};
+        HANDLE pipe = CreateFileW(legacy_pipe, GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) return nullptr;
+        bool ok = pipe_io(pipe, &h, sizeof(h), false) && valid_frame(h);
+        if (ok) {
+            fallback.resize(size_t(h.width)*h.height*3/2);
+            ok = pipe_io(pipe, fallback.data(), DWORD(fallback.size()), false);
+        }
+        CloseHandle(pipe);
+        if (!ok) h = {};
+        return ok ? fallback.data() : nullptr;
+    }
+
 public:
     FrameReader() = default;
     FrameReader(const FrameReader&) = delete;
@@ -126,23 +145,48 @@ public:
     ~FrameReader() { reset(); }
     bool used_shared_memory() const { return shared; }
 
-    const uint8_t* read(FrameHeader& h, bool allow_shared = true) {
+    void restart() {
+        startup_frames = 0;
+        retry_shared_at = 0;
+    }
+
+    const uint8_t* read(FrameHeader& h, bool allow_shared = true, bool warmup = true) {
+        if (warmup && allow_shared && startup_frames < 5) {
+            const uint8_t* p = read_legacy(h);
+            ++startup_frames;
+            if (p) return p;
+        }
+        if (warmup && GetTickCount64() < retry_shared_at) return read_legacy(h);
         shared = false;
         h = {};
         HANDLE pipe = CreateFileW(frame_pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) return nullptr;
+        if (pipe == INVALID_HANDLE_VALUE) {
+            retry_shared_at = GetTickCount64()+1000;
+            return read_legacy(h);
+        }
         BrokerIdentity broker{};
         FrameResponse response{};
         const uint8_t* pixels = nullptr;
+        bool received = false;
         if (pipe_io(pipe, &broker, sizeof(broker), false)) {
             broker.sid[_countof(broker.sid)-1] = 0;
+            if (!broker.sid[0]) {
+                CloseHandle(pipe);
+                retry_shared_at = GetTickCount64()+1000;
+                return read_legacy(h);
+            }
             if (allow_shared) prepare(broker.sid);
             FrameRequest outgoing = allow_shared ? request : FrameRequest{};
             if (pipe_io(pipe, &outgoing, sizeof(outgoing), true) &&
-                pipe_io(pipe, &response, sizeof(response), false) &&
-                valid_frame(response.header)) {
+                pipe_io(pipe, &response, sizeof(response), false)) {
+                received = true;
                 h = response.header;
+                if (!valid_frame(h)) {
+                    CloseHandle(pipe);
+                    h = {};
+                    return nullptr;
+                }
                 if (response.shared == 1 && view && allow_shared) {
                     shared = true;
                     pixels = view;
@@ -153,7 +197,10 @@ public:
             }
         }
         CloseHandle(pipe);
-        if (!pixels) h = {};
+        if (!pixels || !received) {
+            retry_shared_at = GetTickCount64()+1000;
+            return read_legacy(h);
+        }
         return pixels;
     }
 };
