@@ -12,7 +12,7 @@ inline bool valid_frame(FrameHeader h) {
     return h.width >= 2 && h.height >= 2 && h.width <= 1920 && h.height <= 1920 &&
         !(h.width % 2) && !(h.height % 2) && uint64_t(h.width) * h.height * 3 / 2 <= max_frame;
 }
-inline bool pipe_io(HANDLE pipe, void* data, DWORD length, bool write) {
+inline DWORD pipe_chunk(HANDLE pipe, void* data, DWORD length, bool write) {
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ov.hEvent) return false;
@@ -28,7 +28,17 @@ inline bool pipe_io(HANDLE pipe, void* data, DWORD length, bool write) {
         }
     }
     CloseHandle(ov.hEvent);
-    return ok && done == length;
+    return ok ? done : 0;
+}
+inline bool pipe_io(HANDLE pipe, void* data, DWORD length, bool write) {
+    auto bytes = static_cast<uint8_t*>(data);
+    while (length) {
+        DWORD n = pipe_chunk(pipe, bytes, length, write);
+        if (!n || n > length) return false;
+        bytes += n;
+        length -= n;
+    }
+    return true;
 }
 inline bool receive_frame(FrameHeader& h, std::vector<uint8_t>& pixels) {
     HANDLE pipe = CreateFileW(frame_pipe, GENERIC_READ, 0, nullptr, OPEN_EXISTING,

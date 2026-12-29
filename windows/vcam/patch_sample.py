@@ -94,9 +94,18 @@ method("MediaStream.cpp", "STDMETHODIMP MediaStream::RequestSample", "// IMFMedi
     RETURN_HR_IF(MF_E_INVALIDREQUEST, _state != MF_STREAM_STATE_RUNNING);
 
     auto now = MFGetSystemTime();
-    if (_next > now) Sleep(DWORD((_next-now+9999)/10000));
+    if (_next > now) {
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (timer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -(_next-now);
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(timer, 100);
+            CloseHandle(timer);
+        } else Sleep(DWORD((_next-now+9999)/10000));
+    }
     now = MFGetSystemTime();
-    _next = now + _duration;
+    _next = (_next > 0 && now-_next < _duration) ? _next+_duration : now+_duration;
     wil::com_ptr_nothrow<IMFSample> sample;
     wil::com_ptr_nothrow<IMFMediaBuffer> buffer;
     RETURN_IF_FAILED(MFCreateSample(&sample));
@@ -130,11 +139,14 @@ static HRESULT RegisterCamera(bool install)
     result = MFStartup(MF_VERSION);
     if (SUCCEEDED(result)) {
         wil::com_ptr_nothrow<IMFVirtualCamera> camera;
-        result = MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource,
+        auto library = LoadLibraryW(L"mfsensorgroup.dll");
+        auto createCamera = library ? reinterpret_cast<decltype(&MFCreateVirtualCamera)>(GetProcAddress(library, "MFCreateVirtualCamera")) : nullptr;
+        result = createCamera ? createCamera(MFVirtualCameraType_SoftwareCameraSource,
             MFVirtualCameraLifetime_System, MFVirtualCameraAccess_AllUsers,
-            L"StreamHelper", L"{E72C2E59-1389-44F4-8E4D-27948A917F36}", nullptr, 0, &camera);
+            L"StreamHelper", L"{E72C2E59-1389-44F4-8E4D-27948A917F36}", nullptr, 0, &camera) : HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         if (SUCCEEDED(result)) result = install ? camera->Start(nullptr) : camera->Remove();
         camera.reset();
+        if (library) FreeLibrary(library);
         MFShutdown();
     }
     if (com) CoUninitialize();

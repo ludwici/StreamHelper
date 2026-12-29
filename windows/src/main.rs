@@ -22,6 +22,8 @@ extern "C" {
     fn frame_clear();
     #[cfg(test)]
     fn frame_test() -> i32;
+    #[cfg(test)]
+    fn frame_source_test() -> i32;
 }
 
 struct Decoder(*mut c_void, Vec<u8>);
@@ -391,6 +393,8 @@ mod tests {
     #[test]
     fn broker_nv12() {
         assert_eq!(unsafe { frame_test() }, 0);
+        let hr = unsafe { frame_source_test() };
+        assert_eq!(hr, 0, "virtual camera source error 0x{hr:08X}");
     }
 
     #[test]

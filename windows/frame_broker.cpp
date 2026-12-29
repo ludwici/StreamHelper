@@ -114,3 +114,93 @@ extern "C" int frame_test() {
     frame_clear();
     return 0;
 }
+
+#include <mfapi.h>
+#include <mfidl.h>
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
+
+#define SOURCE_CHECK(expr) do { HRESULT hr = (expr); if (FAILED(hr)) return hr; } while (0)
+static HRESULT check_source() {
+    HMODULE module = LoadLibraryW(L"vcam-output\\VCamSampleSource.dll");
+    if (!module) return HRESULT_FROM_WIN32(GetLastError());
+    // Keep the DLL loaded until process exit; Media Foundation may retain COM objects.
+    using Factory = HRESULT (STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
+    auto factory = reinterpret_cast<Factory>(GetProcAddress(module, "DllGetClassObject"));
+    if (!factory) return E_FAIL;
+    const CLSID clsid = {0xe72c2e59,0x1389,0x44f4,{0x8e,0x4d,0x27,0x94,0x8a,0x91,0x7f,0x36}};
+    ComPtr<IClassFactory> cf;
+    SOURCE_CHECK(factory(clsid, IID_PPV_ARGS(&cf)));
+    ComPtr<IMFActivate> activate;
+    SOURCE_CHECK(cf->CreateInstance(nullptr, IID_PPV_ARGS(&activate)));
+    ComPtr<IMFMediaSource> source;
+    SOURCE_CHECK(activate->ActivateObject(IID_PPV_ARGS(&source)));
+    ComPtr<IMFPresentationDescriptor> pd;
+    SOURCE_CHECK(source->CreatePresentationDescriptor(&pd));
+    ComPtr<IMFStreamDescriptor> sd;
+    BOOL selected = FALSE;
+    SOURCE_CHECK(pd->GetStreamDescriptorByIndex(0, &selected, &sd));
+    ComPtr<IMFMediaTypeHandler> handler;
+    SOURCE_CHECK(sd->GetMediaTypeHandler(&handler));
+    DWORD count = 0;
+    SOURCE_CHECK(handler->GetMediaTypeCount(&count));
+    if (count != 18) return E_FAIL;
+    // Default output remains 1920x1080/30 regardless of the input dimensions.
+    SOURCE_CHECK(pd->SelectStream(0));
+    PROPVARIANT start{};
+    SOURCE_CHECK(source->Start(pd.Get(), nullptr, &start));
+    ComPtr<IMFMediaEvent> evt;
+    SOURCE_CHECK(source->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt));
+    MediaEventType eventType;
+    SOURCE_CHECK(evt->GetType(&eventType));
+    if (eventType != MENewStream) return E_FAIL;
+    PROPVARIANT value{};
+    SOURCE_CHECK(evt->GetValue(&value));
+    ComPtr<IMFMediaStream> stream;
+    HRESULT hr = value.punkVal->QueryInterface(IID_PPV_ARGS(&stream));
+    PropVariantClear(&value);
+    SOURCE_CHECK(hr);
+    evt.Reset();
+    SOURCE_CHECK(stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt));
+    for (const FrameHeader h : {FrameHeader{640,480},FrameHeader{480,640},FrameHeader{1920,1080}}) {
+        std::vector<uint8_t> input(h.width*h.height*3/2, 128);
+        memset(input.data(), 80, h.width*h.height);
+        frame_publish(input.data(), h.width, h.height);
+        SOURCE_CHECK(stream->RequestSample(nullptr));
+        evt.Reset();
+        SOURCE_CHECK(stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt));
+        SOURCE_CHECK(evt->GetType(&eventType));
+        if (eventType != MEMediaSample) return E_FAIL;
+        PROPVARIANT sampleValue{};
+        SOURCE_CHECK(evt->GetValue(&sampleValue));
+        ComPtr<IMFSample> sample;
+        HRESULT sampleHr = sampleValue.punkVal->QueryInterface(IID_PPV_ARGS(&sample));
+        PropVariantClear(&sampleValue);
+        SOURCE_CHECK(sampleHr);
+        ComPtr<IMFMediaBuffer> buffer;
+        SOURCE_CHECK(sample->GetBufferByIndex(0, &buffer));
+        DWORD len = 0;
+        SOURCE_CHECK(buffer->GetCurrentLength(&len));
+        if (len != 1920*1080*3/2) return E_FAIL;
+        BYTE* data = nullptr;
+        SOURCE_CHECK(buffer->Lock(&data, nullptr, nullptr));
+        auto center = data[540*1920+960];
+        SOURCE_CHECK(buffer->Unlock());
+        if (center != 80) return E_FAIL;
+    }
+    frame_clear();
+    SOURCE_CHECK(source->Stop());
+    SOURCE_CHECK(source->Shutdown());
+    return S_OK;
+}
+extern "C" int frame_source_test() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr)) return hr;
+    hr = MFStartup(MF_VERSION);
+    if (SUCCEEDED(hr)) {
+        hr = check_source();
+        MFShutdown();
+    }
+    CoUninitialize();
+    return hr;
+}
