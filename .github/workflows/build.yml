@@ -13,17 +13,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: tshino/softcam
-          ref: v1.8.1
+          ref: afb424c2415b04da627fa1a7b4706575c2ba3010
           path: softcam
           persist-credentials: false
       - uses: microsoft/setup-msbuild@v2
-      - name: Build DirectShow filter
-        working-directory: softcam
-        run: |
-          git rev-parse HEAD
-          git grep -inE 'scCreateCamera|DirectShow Softcam|DEFINE_GUID|CLSID_Softcam|DllRegisterServer' -- src ':!src/baseclasses'
-          msbuild softcam.sln /m /p:Configuration=Release /p:Platform=x64 /v:minimal
-      - uses: actions/setup-dotnet@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          dotnet-version: 8.0.x
-      - run: dotnet publish windows -c Release -r win-x64 --self-contained -o dist
+          workspaces: windows
+      - run: ./windows/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StreamHelper-Windows-x64
+          path: windows/Output/StreamHelper-Setup.exe
+          if-no-files-found: error

@@ -1,0 +1,220 @@
+#![windows_subsystem = "windows"]
+
+use anyhow::{ensure, Result};
+use openh264::{decoder::Decoder, formats::YUVSource};
+use rand::Rng;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::c_void, io::{Read, Write}, net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{Arc, Mutex}, thread, time::{Duration, Instant},
+};
+use yuv::{yuv420_to_bgr, YuvPlanarImage, YuvRange, YuvStandardMatrix};
+
+#[link(name = "softcam")]
+extern "C" {
+    fn scCreateCamera(width: i32, height: i32, rate: f32) -> *mut c_void;
+    fn scSendFrame(camera: *mut c_void, data: *const u8);
+    fn scDeleteCamera(camera: *mut c_void);
+}
+
+struct Camera(*mut c_void, Vec<u8>);
+impl Drop for Camera {
+    fn drop(&mut self) {
+        self.1.fill(0);
+        unsafe {
+            scSendFrame(self.0, self.1.as_ptr());
+            scDeleteCamera(self.0);
+        }
+    }
+}
+
+#[derive(Default, Serialize, Clone)]
+struct Info {
+    ips: Vec<String>,
+    code: String,
+    message: String,
+    mode: Option<i32>,
+    fps: u32,
+}
+#[derive(Default)]
+struct Session {
+    info: Info,
+    change: Option<i32>,
+    stop: bool,
+    preview: bool,
+    pixels: Vec<u8>,
+}
+type Shared = Arc<Mutex<Session>>;
+
+#[tauri::command]
+fn status(state: tauri::State<Shared>) -> Info {
+    state.lock().unwrap().info.clone()
+}
+#[tauri::command]
+fn apply(state: tauri::State<Shared>, mode: i32) {
+    let mut s = state.lock().unwrap();
+    if s.info.mode.is_some() && (0..18).contains(&mode) {
+        s.change = Some(mode);
+    }
+}
+#[tauri::command]
+fn disconnect(state: tauri::State<Shared>) {
+    state.lock().unwrap().stop = true;
+}
+#[tauri::command]
+fn preview(state: tauri::State<Shared>, enabled: bool) -> tauri::ipc::Response {
+    let mut s = state.lock().unwrap();
+    s.preview = enabled;
+    if !enabled {
+        s.pixels.clear();
+    }
+    tauri::ipc::Response::new(std::mem::take(&mut s.pixels))
+}
+
+fn sizes(mode: i32) -> Result<(usize, usize)> {
+    ensure!((0..18).contains(&mode), "Неизвестный режим");
+    Ok([(640, 480), (1280, 720), (1920, 1080)][mode as usize / 6])
+}
+
+fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shared) -> Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(6)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut tls = StreamOwned::new(ServerConnection::new(config)?, stream);
+    let mut auth = [0u8; 6];
+    tls.read_exact(&mut auth)?;
+    ensure!(auth == pin.as_bytes(), "Неверный код");
+    tls.write_all(&[1])?;
+    tls.flush()?;
+    {
+        let mut s = state.lock().unwrap();
+        s.info.code.clear();
+        s.info.message = "Запуск камеры…".into();
+    }
+    let mut active = None;
+    let mut dims = (0, 0);
+    let mut packet = Vec::new();
+    let mut frames = 0;
+    let mut mark = Instant::now();
+    let mut last = mark;
+    loop {
+        let mut header = [0; 4];
+        tls.read_exact(&mut header)?;
+        let length = i32::from_be_bytes(header);
+        if length < 0 {
+            ensure!(length >= -18, "Ошибка режима");
+            let mode = -1 - length;
+            let (w, h) = sizes(mode)?;
+            if dims != (w, h) {
+                drop(active.take());
+                let handle = unsafe { scCreateCamera(w as i32, h as i32, 0.0) };
+                ensure!(!handle.is_null(), "Виртуальная камера занята");
+                active = Some((Camera(handle, vec![0; w*h*3]), Decoder::new()?));
+                dims = (w, h);
+            } else if let Some((_, decoder)) = &mut active {
+                *decoder = Decoder::new()?;
+            }
+            let mut s = state.lock().unwrap();
+            s.info.mode = Some(mode);
+            s.info.message = "Ожидаю первый кадр".into();
+            s.pixels.clear();
+            continue;
+        }
+        ensure!((1..=4194304).contains(&length), "Ошибка размера кадра");
+        packet.resize(length as usize, 0);
+        tls.read_exact(&mut packet)?;
+        {
+            let mut s = state.lock().unwrap();
+            ensure!(!s.stop, "Отключено");
+            if let Some(mode) = s.change.take() {
+                drop(s);
+                tls.write_all(&mode.to_be_bytes())?;
+                tls.flush()?;
+            }
+        }
+        let (cam, decoder) = active.as_mut().ok_or_else(|| anyhow::anyhow!("Нет параметров"))?;
+        let Some(image) = decoder.decode(&packet)? else { continue };
+        let (w, h) = dims;
+        ensure!(image.dimensions() == dims, "Камера изменила размер кадра");
+        let (ys, us, vs) = image.strides();
+        let planar = YuvPlanarImage {
+            y_plane: image.y(), y_stride: ys as u32,
+            u_plane: image.u(), u_stride: us as u32,
+            v_plane: image.v(), v_stride: vs as u32,
+            width: w as u32, height: h as u32,
+        };
+        yuv420_to_bgr(&planar, &mut cam.1, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
+        unsafe { scSendFrame(cam.0, cam.1.as_ptr()); }
+        frames += 1;
+        let mut s = state.lock().unwrap();
+        if mark.elapsed() >= Duration::from_secs(1) {
+            s.info.fps = (frames as f64 / mark.elapsed().as_secs_f64()).round() as u32;
+            s.info.message = "Камера активна".into();
+            frames = 0;
+            mark = Instant::now();
+        }
+        if s.preview && s.pixels.is_empty() && last.elapsed() >= Duration::from_millis(90) {
+            last = Instant::now();
+            let step = w / 320;
+            let p = &mut s.pixels;
+            p.reserve(320 * (h / step) * 4);
+            for row in cam.1.chunks_exact(w * 3).step_by(step) {
+                for bgr in row.chunks_exact(3).step_by(step) {
+                    p.extend_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
+                }
+            }
+        }
+    }
+}
+
+fn serve(state: &Shared) -> Result<()> {
+    let cert = rcgen::generate_simple_self_signed(vec!["streamhelper.local".into()])?;
+    let hash = format!("{:X}", Sha256::digest(cert.cert.der().as_ref()));
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let config = Arc::new(ServerConfig::builder().with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())?);
+    let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 48721))?;
+    let mut message = "Ожидаю телефон".to_string();
+    loop {
+        let pin = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
+        let interfaces = if_addrs::get_if_addrs()?;
+        {
+            let mut s = state.lock().unwrap();
+            *s = Session::default();
+            s.info.ips = interfaces.iter().filter_map(|i| match i.ip() {
+                std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip.to_string()),
+                _ => None,
+            }).collect();
+            s.info.code = format!("{}-{}-{}-{}", &hash[..4], &hash[4..8], &hash[8..12], pin);
+            s.info.message = message;
+        }
+        let (stream, remote) = socket.accept()?;
+        let local = stream.local_addr()?.ip();
+        let lan = interfaces.iter().any(|i| match (&i.addr, remote.ip()) {
+            (if_addrs::IfAddr::V4(a), std::net::IpAddr::V4(b)) =>
+                i.ip() == local && b.is_private() && (u32::from(a.ip) ^ u32::from(b)) & u32::from(a.netmask) == 0,
+            _ => false,
+        });
+        message = "Ожидаю телефон".into();
+        if lan {
+            if let Err(error) = receive(stream, config.clone(), &pin, state) {
+                message = format!("Соединение закрыто · {error}");
+            }
+        }
+    }
+}
+
+fn main() {
+    let state = Shared::default();
+    let worker = state.clone();
+    thread::spawn(move || {
+        if let Err(e) = serve(&worker) {
+            worker.lock().unwrap().info.message = e.to_string();
+        }
+    });
+    tauri::Builder::default().manage(state)
+        .invoke_handler(tauri::generate_handler![status, apply, disconnect, preview])
+        .run(tauri::generate_context!()).expect("StreamHelper");
+}

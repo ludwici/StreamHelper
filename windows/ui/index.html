@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>StreamHelper</title>
+<link rel="stylesheet" href="style.css">
+<header><strong>StreamHelper</strong><span id="state"></span></header>
+<main>
+<section>
+  <article id="pair">
+    <small>ПОДКЛЮЧЕНИЕ ПО WI-FI</small>
+    <h1>Подключи телефон</h1>
+    <p>Открой StreamHelper на Android в той же сети. Введи адрес ПК и код.</p>
+    <p>IPv4 компьютера</p><b id="ip"></b>
+    <p>Код подключения</p><b id="code"></b>
+  </article>
+  <article id="live" hidden>
+    <div id="screen">
+      <canvas hidden width="320" height="180"></canvas>
+      <span id="placeholder">Предпросмотр скрыт</span>
+    </div>
+    <h2 id="stats"></h2>
+    <label><input type="checkbox" id="show"> Показывать видео на ПК</label>
+    <p>Скрытие предпросмотра не останавливает передачу в другие приложения.</p>
+  </article>
+</section>
+<aside>
+  <small>ВИДЕО</small>
+  <fieldset disabled>
+    <label>Камера<select id="lens"><option>Основная</option><option>Фронтальная</option></select></label>
+    <label>Разрешение<select id="size"><option>640 × 480</option><option selected>1280 × 720</option><option>1920 × 1080</option></select></label>
+    <label>Частота кадров<select id="rate"><option>15 FPS</option><option selected>30 FPS</option><option>60 FPS</option></select></label>
+    <button id="apply">Применить</button>
+    <button id="stop">Отключить телефон</button>
+  </fieldset>
+</aside>
+</main>
+<footer>Выбери StreamHelper в списке камер OBS или другого приложения после подключения.</footer>
+<script src="app.js"></script>
+</html>

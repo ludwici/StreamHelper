@@ -1,0 +1,23 @@
+{
+  "productName": "StreamHelper",
+  "version": "0.1.0",
+  "identifier": "dev.ludwici.streamhelper",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "StreamHelper",
+        "width": 840,
+        "height": 590,
+        "minWidth": 720,
+        "minHeight": 540
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' blob:"
+    }
+  }
+}
