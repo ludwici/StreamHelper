@@ -48,7 +48,7 @@ jobs:
           if [ -n "$KEYSTORE" ]; then
             printf '%s' "$KEYSTORE" | base64 -d > streamhelper.jks
           fi
-          gradle assembleRelease
+          gradle testReleaseUnitTest assembleRelease
           cp build/outputs/apk/release/*.apk StreamHelper.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify StreamHelper.apk
       - uses: actions/upload-artifact@v4

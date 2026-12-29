@@ -1,6 +1,6 @@
 [package]
 name = "streamhelper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [features]
@@ -9,6 +9,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = "2"
+cc = "1"
 
 [dependencies]
 tauri = "2"
@@ -18,6 +19,6 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 rand = "0.8"
 sha2 = "0.10"
 if-addrs = "0.13"
-openh264 = "0.9"
 yuv = "0.8"
 anyhow = "1"
+qrcode = { version = "0.14", default-features = false }

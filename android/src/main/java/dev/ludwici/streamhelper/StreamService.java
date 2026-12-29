@@ -71,7 +71,7 @@ public class StreamService extends Service {
         wifi = getApplicationContext().getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "StreamHelper:video");
         cpu.acquire();
         wifi.acquire();
-        new Thread(() -> connect(intent.getStringExtra("ip"), intent.getStringExtra("code")), "Receiver").start();
+        new Thread(() -> connect(new Pairing(intent.getStringExtra("pair"))), "Receiver").start();
         return START_NOT_STICKY;
     }
 
@@ -107,11 +107,11 @@ public class StreamService extends Service {
                 try {
                     byte[] hash = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
                     StringBuilder fingerprint = new StringBuilder();
-                    for (int i = 0; i < 6; i++) {
+                    for (int i = 0; i < hash.length; i++) {
                         fingerprint.append(String.format(Locale.ROOT, "%02X", hash[i]));
                     }
-                    if (!token.startsWith(fingerprint.toString())) {
-                        throw new CertificateException("Проверь код ПК");
+                    if (!token.equals(fingerprint.toString())) {
+                        throw new CertificateException("Сертификат ПК изменился. Отсканируй QR-код заново");
                     }
                 } catch (java.security.NoSuchAlgorithmException e) {
                     throw new CertificateException(e);
@@ -123,44 +123,79 @@ public class StreamService extends Service {
         return tls;
     }
 
-    private void connect(String host, String token) {
-        try {
-            InetAddress ip = InetAddresses.parseNumericAddress(host);
-            if (!(ip instanceof Inet4Address) || !ip.isSiteLocalAddress()) {
-                throw new IOException("Укажи локальный IPv4 компьютера");
+    private void connect(Pairing pairing) {
+        IOException last = null;
+        for (String host : pairing.hosts) {
+            if (closed) {
+                return;
             }
-            Network network = localWifi(ip);
-            try (Socket raw = network.getSocketFactory().createSocket()) {
-                socket = raw;
-                if (closed) {
+            try {
+                InetAddress ip = InetAddresses.parseNumericAddress(host);
+                Network network = localWifi(ip);
+                try (Socket raw = network.getSocketFactory().createSocket()) {
+                    socket = raw;
+                    if (closed) {
+                        return;
+                    }
+                    raw.setTcpNoDelay(true);
+                    raw.setSendBufferSize(128 * 1024);
+                    raw.setSoTimeout(8000);
+                    raw.connect(new InetSocketAddress(ip, 48721), 2500);
+                    try (SSLSocket tls = secure(raw, host, pairing.fingerprint)) {
+                        DataInputStream in = new DataInputStream(tls.getInputStream());
+                        DataOutputStream out = new DataOutputStream(new BufferedOutputStream(tls.getOutputStream(), 16384));
+                        out.writeBytes(pairing.secret);
+                        out.flush();
+                        if (in.read() != 1) {
+                            throw new IOException("Код устарел. Отсканируй новый QR-код");
+                        }
+                        connected = true;
+                        tls.setSoTimeout(0);
+                        status = "ПК подключён · запуск камеры…";
+                        writer = new Thread(() -> write(out), "Video");
+                        writer.start();
+                        change(pending);
+                        while (!closed) {
+                            int command = in.readInt();
+                            if (command == -1) {
+                                int size = in.readUnsignedShort();
+                                if (size > 2048) {
+                                    throw new IOException("Ошибка протокола");
+                                }
+                                byte[] text = new byte[size];
+                                in.readFully(text);
+                                throw new IOException(new String(text, java.nio.charset.StandardCharsets.UTF_8));
+                            } else if (command == -2) {
+                                handler.post(() -> {
+                                    if (capture != null && !closed) {
+                                        capture.sync();
+                                    }
+                                });
+                            } else if (command == -3) {
+                                status = "В эфире   •   " + description;
+                            } else {
+                                change(command);
+                            }
+                        }
+                        return;
+                    }
+                }
+            } catch (Exception e) {
+                if (connected) {
+                    fail(e instanceof EOFException ? new IOException("ПК закрыл соединение. Проверь статус на ПК") : e);
                     return;
                 }
-                raw.setTcpNoDelay(true);
-                raw.setSendBufferSize(128 * 1024);
-                raw.setSoTimeout(6000);
-                raw.connect(new InetSocketAddress(ip, 48721), 5000);
-                try (SSLSocket tls = secure(raw, host, token)) {
-                    DataInputStream in = new DataInputStream(tls.getInputStream());
-                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(tls.getOutputStream(), 16384));
-                    out.writeBytes(token.substring(12));
-                    out.flush();
-                    if (in.read() != 1) {
-                        throw new IOException("Проверь код подключения");
-                    }
-                    tls.setSoTimeout(0);
-                    writer = new Thread(() -> write(out), "Video");
-                    writer.start();
-                    connected = true;
-                    change(pending);
-                    while (!closed) {
-                        change(in.readInt());
-                    }
+                if (socket != null && socket.isConnected()) {
+                    last = e instanceof IOException ? (IOException) e : new IOException(e);
+                } else if (last == null) {
+                    last = new IOException("Проверь Wi-Fi и доступ к ПК в домашней сети", e);
                 }
             }
-        } catch (Exception e) {
-            fail(e);
         }
+        fail(last == null ? new IOException("ПК недоступен") : last);
     }
+
+    private volatile String description;
 
     private void write(DataOutputStream out) {
         try {
@@ -175,7 +210,9 @@ public class StreamService extends Service {
                 out.flush();
             }
         } catch (Exception e) {
-            fail(e);
+            if (!closed) {
+                handler.postDelayed(() -> fail(new IOException("Передача прервана. Проверь Wi-Fi и статус на ПК", e)), 750);
+            }
         }
     }
 
@@ -215,7 +252,8 @@ public class StreamService extends Service {
 
     void ready(int value, String description) {
         mode = value;
-        status = "В эфире   •   " + description;
+        this.description = description;
+        status = "Ожидаю подтверждения видео от ПК…";
         packets.clear();
         packets.add(new byte[]{(byte) value});
     }

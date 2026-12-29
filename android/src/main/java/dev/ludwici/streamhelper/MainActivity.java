@@ -6,14 +6,15 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.os.*;
-import android.text.InputType;
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
 import android.view.*;
 import android.widget.*;
 
 public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout panel;
-    private EditText address, code;
+    private String scanned;
     private TextView status;
     private Button connect;
     private Spinner quality, fps;
@@ -25,9 +26,7 @@ public class MainActivity extends Activity {
         public void run() {
             boolean live = StreamService.running;
             status.setText(StreamService.status);
-            address.setEnabled(!live);
-            code.setEnabled(!live);
-            connect.setText(live ? "Остановить" : "Подключиться");
+            connect.setText(live ? "Остановить" : "Сканировать QR-код");
             if (live && shown != StreamService.mode) {
                 select(StreamService.mode);
             }
@@ -100,22 +99,13 @@ public class MainActivity extends Activity {
         label("StreamHelper", 30, -1).setTypeface(Typeface.DEFAULT_BOLD);
         status = label(StreamService.status, 16, MINT);
         label("Подключение по Wi-Fi", 14, 0xffa2b7ca);
-        address = add(new EditText(this));
-        address.setHint("IPv4 компьютера");
-        address.setInputType(InputType.TYPE_CLASS_PHONE);
-        address.setText(getPreferences(0).getString("ip", ""));
-        code = add(new EditText(this));
-        code.setHint("Код с экрана ПК");
-        code.setSingleLine();
-        code.setSaveEnabled(false);
-        code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
-        connect = button("Подключиться", v -> {
+        connect = button("Сканировать QR-код", v -> {
             if (StreamService.running) {
                 stopService(new Intent(this, StreamService.class));
             } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(Build.VERSION.SDK_INT >= 33 ? new String[]{Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS} : new String[]{Manifest.permission.CAMERA}, 1);
             } else {
-                connect();
+                scan();
             }
         });
         connect.setBackgroundColor(MINT);
@@ -142,21 +132,33 @@ public class MainActivity extends Activity {
         label("После начала передачи можно заблокировать телефон кнопкой питания. Остановить камеру можно из уведомления.", 14, 0xffa2b7ca);
     }
 
-    private void connect() {
-        String ip = address.getText().toString().trim();
-        String token = code.getText().toString().replaceAll("[- ]", "").toUpperCase(java.util.Locale.ROOT);
-        if (!token.matches("[A-F0-9]{12}[0-9]{6}")) {
-            Toast.makeText(this, "Введи все 18 символов кода с ПК", Toast.LENGTH_LONG).show();
+    private void scan() {
+        new IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                .setPrompt("Наведи камеру на QR-код в StreamHelper на ПК")
+                .setBeepEnabled(false).setBarcodeImageEnabled(false).initiateScan();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        IntentResult result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
+        if (result == null) {
+            super.onActivityResult(requestCode, resultCode, data);
             return;
         }
-        getPreferences(0).edit().putString("ip", ip).apply();
-        startForegroundService(new Intent(this, StreamService.class).putExtra("ip", ip).putExtra("code", token).putExtra("mode", mode()));
+        if (result.getContents() != null) {
+            try {
+                new Pairing(result.getContents());
+                scanned = result.getContents();
+            } catch (IllegalArgumentException e) {
+                Toast.makeText(this, "Нужен QR-код из StreamHelper 0.2 на ПК", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     @Override
     public void onRequestPermissionsResult(int id, String[] permissions, int[] results) {
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
-            connect();
+            scan();
         } else {
             Toast.makeText(this, "Нужен доступ к камере", Toast.LENGTH_LONG).show();
         }
@@ -184,6 +186,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (scanned != null && !StreamService.running) {
+            startForegroundService(new Intent(this, StreamService.class).putExtra("pair", scanned).putExtra("mode", mode()));
+        }
+        scanned = null;
         refresh.run();
     }
 

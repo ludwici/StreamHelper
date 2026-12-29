@@ -21,7 +21,7 @@ final class CameraStream implements AutoCloseable {
     private CameraCaptureSession session;
     private boolean closed;
     private byte[] config;
-    private boolean skip;
+    private boolean skip = true;
 
     CameraStream(StreamService owner, Handler handler) {
         this.owner = owner;
@@ -168,7 +168,14 @@ final class CameraStream implements AutoCloseable {
                     return;
                 }
                 try {
-                    if (info.size == 0 || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                    if (info.size == 0) {
+                        return;
+                    }
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        if (config == null || config.length == 0) {
+                            config = new byte[info.size];
+                            codec.getOutputBuffer(index).get(config);
+                        }
                         return;
                     }
                     boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
@@ -183,9 +190,7 @@ final class CameraStream implements AutoCloseable {
                     codec.getOutputBuffer(index).get(packet, prefix, info.size);
                     skip = !owner.send(packet);
                     if (skip) {
-                        Bundle options = new Bundle();
-                        options.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-                        codec.setParameters(options);
+                        sync();
                     }
                 } catch (Exception e) {
                     fail(e);
@@ -197,6 +202,19 @@ final class CameraStream implements AutoCloseable {
         encoder.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         input = encoder.createInputSurface();
         encoder.start();
+    }
+
+    void sync() {
+        if (closed || encoder == null) {
+            return;
+        }
+        skip = true;
+        Bundle options = new Bundle();
+        options.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+        try {
+            encoder.setParameters(options);
+        } catch (IllegalStateException ignored) {
+        }
     }
 
     @Override
