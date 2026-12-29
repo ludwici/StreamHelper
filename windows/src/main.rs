@@ -13,18 +13,15 @@ use std::{
 };
 use yuv::{yuv420_to_bgr, YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
-#[link(name = "softcam")]
-extern "C" {
-    fn scCreateCamera(width: i32, height: i32, rate: f32) -> *mut c_void;
-    fn scIsConnected(camera: *mut c_void) -> bool;
-    fn scSendFrame(camera: *mut c_void, data: *const u8);
-    fn scDeleteCamera(camera: *mut c_void);
-}
-
 extern "C" {
     fn decoder_open(out: *mut *mut c_void, width: u32, height: u32, fps: u32) -> i32;
     fn decoder_frame(d: *mut c_void, data: *const u8, size: u32, planes: *mut u8) -> i32;
     fn decoder_close(d: *mut c_void);
+    fn frame_start();
+    fn frame_publish(pixels: *const u8, width: u32, height: u32);
+    fn frame_clear();
+    #[cfg(test)]
+    fn frame_test() -> i32;
 }
 
 struct Decoder(*mut c_void, Vec<u8>);
@@ -42,17 +39,6 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { decoder_close(self.0); }
-    }
-}
-
-struct Camera(*mut c_void, Vec<u8>);
-impl Drop for Camera {
-    fn drop(&mut self) {
-        self.1.fill(0);
-        unsafe {
-            scSendFrame(self.0, self.1.as_ptr());
-            scDeleteCamera(self.0);
-        }
     }
 }
 
@@ -175,6 +161,7 @@ fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shar
     }
     tls.sock.set_read_timeout(Some(Duration::from_secs(20)))?;
     let result = video(&mut tls, state);
+    unsafe { frame_clear(); }
     if let Err(error) = &result {
         let text = error.to_string();
         if text.len() <= 2048 {
@@ -200,6 +187,7 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
     let mut output_dims = (0, 0);
     let mut rotation = 0;
     let mut rotated = Vec::new();
+    let mut bgr = Vec::new();
     let mut packet = Vec::new();
     let mut frames = 0;
     let mut mark = Instant::now();
@@ -236,20 +224,13 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
             let mode = -1 - length;
             let (w, h) = sizes(mode)?;
             let requested_rate = [15, 30, 60][mode as usize / 2 % 3];
-            // A portrait stream rotates the landscape sensor image before DirectShow.
+            // Rotate before publishing to the system camera.
             rotation = if mode >= 18 { if sensor_rotation == 270 { 270 } else { 90 } } else { 0 };
             let (ow, oh) = if rotation == 90 || rotation == 270 { (h,w) } else { (w,h) };
             rotated.resize(if rotation == 0 { 0 } else { w*h*3/2 }, 0);
-            if output_dims != (ow, oh) || rate != requested_rate {
-                rate = requested_rate;
-                drop(active.take());
-                let handle = unsafe { scCreateCamera(ow as i32, oh as i32, rate as f32) };
-                ensure!(!handle.is_null(), "Виртуальная камера занята");
-                active = Some((Camera(handle, vec![0; ow*oh*3]), Decoder::new(w, h, rate)?));
-                output_dims = (ow, oh);
-            } else if let Some((_, decoder)) = &mut active {
-                *decoder = Decoder::new(w, h, rate)?;
-            }
+            rate = requested_rate;
+            active = Some(Decoder::new(w, h, rate)?);
+            output_dims = (ow, oh);
             dims = (w,h);
             let mut s = state.lock().unwrap();
             s.info.applying = false;
@@ -280,7 +261,7 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
                 tls.flush()?;
             }
         }
-        let (cam, decoder) = active.as_mut().ok_or_else(|| anyhow::anyhow!("Нет параметров"))?;
+        let decoder = active.as_mut().ok_or_else(|| anyhow::anyhow!("Нет параметров"))?;
         let (w, h) = dims;
         if waiting && !packet.windows(4).any(|p| p[..3] == [0,0,1] && p[3] & 31 == 5) {
             if mark.elapsed() > Duration::from_secs(8) {
@@ -320,10 +301,6 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
         }
         let draw = s.preview && s.pixels.is_empty() && last.elapsed() >= Duration::from_millis(90);
         drop(s);
-        let consumer = unsafe { scIsConnected(cam.0) };
-        if !consumer && !draw {
-            continue;
-        }
         let planes = if rotation == 0 {
             &decoder.1
         } else {
@@ -331,6 +308,10 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
             &rotated
         };
         let (w,h) = output_dims;
+        unsafe { frame_publish(planes.as_ptr(), w as u32, h as u32); }
+        if !draw {
+            continue;
+        }
         let (y, chroma) = planes.split_at(w*h);
         let (u,v) = chroma.split_at(w*h/4);
         let planar = YuvPlanarImage {
@@ -339,14 +320,12 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
             v_plane: v, v_stride: (w/2) as u32,
             width: w as u32, height: h as u32,
         };
-        yuv420_to_bgr(&planar, &mut cam.1, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
-        if consumer || draw {
-            unsafe { scSendFrame(cam.0, cam.1.as_ptr()); }
-        }
+        bgr.resize(w*h*3, 0);
+        yuv420_to_bgr(&planar, &mut bgr, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
         let mut s = state.lock().unwrap();
         if draw && s.preview {
             last = Instant::now();
-            preview_frame(&mut s.pixels, &cam.1, w, h);
+            preview_frame(&mut s.pixels, &bgr, w, h);
         }
     }
 }
@@ -390,6 +369,7 @@ fn serve(state: &Shared) -> Result<()> {
 }
 
 fn main() {
+    unsafe { frame_start(); }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let state = Shared::default();
     let worker = state.clone();
@@ -407,6 +387,11 @@ fn main() {
 mod tests {
     use super::*;
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
+
+    #[test]
+    fn broker_nv12() {
+        assert_eq!(unsafe { frame_test() }, 0);
+    }
 
     #[test]
     fn generates_pairing_matrix() {

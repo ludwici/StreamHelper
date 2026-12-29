@@ -107,13 +107,19 @@ final class CameraStream implements AutoCloseable {
     private void configure(int w, int h, int fps, String codecName) throws IOException {
         MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        f.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(900000, w * h * fps / 7));
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         f.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps);
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         f.setInteger(MediaFormat.KEY_PRIORITY, 0);
         encoder = MediaCodec.createByCodecName(codecName);
+        MediaCodecInfo.CodecCapabilities caps = encoder.getCodecInfo().getCapabilitiesForType("video/avc");
+        Range<Integer> bitrates = caps.getVideoCapabilities().getBitrateRange();
+        int targetBitrate = Math.max(1_200_000, w * h * fps / 4);
+        f.setInteger(MediaFormat.KEY_BIT_RATE, bitrates.clamp(targetBitrate));
+        if (caps.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)) {
+            f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+        }
         encoder.setCallback(new MediaCodec.Callback() {
             public void onInputBufferAvailable(MediaCodec codec, int index) {}
             public void onError(MediaCodec codec, MediaCodec.CodecException e) {
