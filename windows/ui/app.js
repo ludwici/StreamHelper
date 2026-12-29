@@ -2,6 +2,7 @@ const invoke = window.__TAURI__.core.invoke
 const el = id => document.getElementById(id)
 const canvas = document.querySelector('canvas')
 let mode = null
+let revision = 0
 let epoch = 0
 function hide() {
   epoch++
@@ -33,7 +34,8 @@ async function poll() {
   el('code').textContent = s.code
   el('pair').hidden = s.mode !== null
   el('live').hidden = document.querySelector('fieldset').disabled = s.mode === null
-  if (s.mode !== mode) {
+  if (s.mode !== mode || revision !== s.revision) {
+    revision = s.revision
     mode = s.mode
     if (mode === null) hide()
     else {

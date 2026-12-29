@@ -15,6 +15,7 @@ use yuv::{yuv420_to_bgr, YuvPlanarImage, YuvRange, YuvStandardMatrix};
 #[link(name = "softcam")]
 extern "C" {
     fn scCreateCamera(width: i32, height: i32, rate: f32) -> *mut c_void;
+    fn scIsConnected(camera: *mut c_void) -> bool;
     fn scSendFrame(camera: *mut c_void, data: *const u8);
     fn scDeleteCamera(camera: *mut c_void);
 }
@@ -37,6 +38,7 @@ struct Info {
     message: String,
     mode: Option<i32>,
     fps: u32,
+    revision: u32,
 }
 #[derive(Default)]
 struct Session {
@@ -95,6 +97,7 @@ fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shar
     }
     let mut active = None;
     let mut dims = (0, 0);
+    let mut rate = 0;
     let mut packet = Vec::new();
     let mut frames = 0;
     let mut mark = Instant::now();
@@ -107,9 +110,11 @@ fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shar
             ensure!(length >= -18, "Ошибка режима");
             let mode = -1 - length;
             let (w, h) = sizes(mode)?;
-            if dims != (w, h) {
+            let requested_rate = [15, 30, 60][mode as usize / 2 % 3];
+            if dims != (w, h) || rate != requested_rate {
+                rate = requested_rate;
                 drop(active.take());
-                let handle = unsafe { scCreateCamera(w as i32, h as i32, 0.0) };
+                let handle = unsafe { scCreateCamera(w as i32, h as i32, rate as f32) };
                 ensure!(!handle.is_null(), "Виртуальная камера занята");
                 active = Some((Camera(handle, vec![0; w*h*3]), Decoder::new()?));
                 dims = (w, h);
@@ -118,6 +123,10 @@ fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shar
             }
             let mut s = state.lock().unwrap();
             s.info.mode = Some(mode);
+            s.info.revision += 1;
+            s.info.fps = 0;
+            frames = 0;
+            mark = Instant::now();
             s.info.message = "Ожидаю первый кадр".into();
             s.pixels.clear();
             continue;
@@ -138,15 +147,6 @@ fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shar
         let Some(image) = decoder.decode(&packet)? else { continue };
         let (w, h) = dims;
         ensure!(image.dimensions() == dims, "Камера изменила размер кадра");
-        let (ys, us, vs) = image.strides();
-        let planar = YuvPlanarImage {
-            y_plane: image.y(), y_stride: ys as u32,
-            u_plane: image.u(), u_stride: us as u32,
-            v_plane: image.v(), v_stride: vs as u32,
-            width: w as u32, height: h as u32,
-        };
-        yuv420_to_bgr(&planar, &mut cam.1, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
-        unsafe { scSendFrame(cam.0, cam.1.as_ptr()); }
         frames += 1;
         let mut s = state.lock().unwrap();
         if mark.elapsed() >= Duration::from_secs(1) {
@@ -155,7 +155,25 @@ fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shar
             frames = 0;
             mark = Instant::now();
         }
-        if s.preview && s.pixels.is_empty() && last.elapsed() >= Duration::from_millis(90) {
+        let draw = s.preview && s.pixels.is_empty() && last.elapsed() >= Duration::from_millis(90);
+        drop(s);
+        let consumer = unsafe { scIsConnected(cam.0) };
+        if !consumer && !draw {
+            continue;
+        }
+        let (ys, us, vs) = image.strides();
+        let planar = YuvPlanarImage {
+            y_plane: image.y(), y_stride: ys as u32,
+            u_plane: image.u(), u_stride: us as u32,
+            v_plane: image.v(), v_stride: vs as u32,
+            width: w as u32, height: h as u32,
+        };
+        yuv420_to_bgr(&planar, &mut cam.1, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
+        if consumer || draw {
+            unsafe { scSendFrame(cam.0, cam.1.as_ptr()); }
+        }
+        let mut s = state.lock().unwrap();
+        if draw && s.preview {
             last = Instant::now();
             let step = w / 320;
             let p = &mut s.pixels;
