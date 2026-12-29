@@ -8,6 +8,9 @@
 #include <objbase.h>
 #include <string>
 #include <cwchar>
+#if defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
 
@@ -91,7 +94,7 @@ class FrameReader {
         if (!converted) return;
         std::wstring acl = L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;OW)(A;;GRGW;;;";
         acl += canonical;
-        acl += L")";
+        acl += L")S:(ML;;NW;;;ME)";
         LocalFree(canonical);
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return;
@@ -187,6 +190,27 @@ inline void make_nv12(uint8_t* out, unsigned w, unsigned h, unsigned stride,
     if (!pixels || !valid_frame(in)) {
         memset(out, 16, size_t(stride)*h);
         memset(out + size_t(stride)*h, 128, size_t(stride)*h/2);
+        return;
+    }
+    if (in.width == w && in.height == h && stride == w) {
+        size_t area = size_t(w)*h, chroma = area/4;
+        memcpy(out, pixels, area);
+        const uint8_t* u = pixels + area;
+        const uint8_t* v = u + chroma;
+        uint8_t* uv = out + area;
+        size_t i = 0;
+#if defined(_M_X64)
+        for (; i+16 <= chroma; i += 16) {
+            auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u+i));
+            auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v+i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(uv+2*i), _mm_unpacklo_epi8(a,b));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(uv+2*i+16), _mm_unpackhi_epi8(a,b));
+        }
+#endif
+        for (; i < chroma; ++i) {
+            uv[2*i] = u[i];
+            uv[2*i+1] = v[i];
+        }
         return;
     }
     unsigned dw = w, dh = h;

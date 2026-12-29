@@ -469,6 +469,21 @@ mod tests {
     }
 
     #[test]
+    fn hd_preview_is_small() -> Result<()> {
+        let (w, h) = (1920, 1080);
+        let mut planes = vec![128; w*h*3/2];
+        planes[..w*h].fill(80);
+        let mut jpeg = Vec::new();
+        preview_frame(&mut jpeg, &planes, w, h, &mut Vec::new(), &mut Vec::new())?;
+        let mut decoder = jpeg_decoder::Decoder::new(jpeg.as_slice());
+        let _ = decoder.decode()?;
+        let info = decoder.info().unwrap();
+        assert_eq!((info.width, info.height), (960, 540));
+        assert!(jpeg.len() < 960*540);
+        Ok(())
+    }
+
+    #[test]
     fn loopback_camera() -> Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["streamhelper.local".into()])?;

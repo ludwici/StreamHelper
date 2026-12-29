@@ -139,6 +139,10 @@ extern "C" int frame_test() {
         out[32] != 128 || out[34] != 90 || out[35] != 200) return 1;
     make_nv12(out, 8, 4, 8, {}, nullptr);
     if (out[2] != 16 || out[35] != 128) return 2;
+    uint8_t direct[12]{};
+    make_nv12(direct, 2, 4, 2, {2,4}, src);
+    if (direct[0] != 64 || direct[8] != 90 || direct[9] != 200 ||
+        direct[10] != 90 || direct[11] != 200) return 5;
     frame_start();
     frame_publish(src, 2, 4);
     FrameHeader h{};
@@ -228,7 +232,7 @@ static HRESULT check_source() {
         SOURCE_CHECK(buffer->Lock(&data, nullptr, nullptr));
         auto center = data[540*1920+960];
         SOURCE_CHECK(buffer->Unlock());
-        if (center != 80) return E_FAIL;
+        if (center != 80 || frame_transport() != 1) return E_FAIL;
     }
     frame_clear();
     SOURCE_CHECK(source->Stop());
