@@ -207,6 +207,7 @@ fn serve(state: &Shared) -> Result<()> {
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let state = Shared::default();
     let worker = state.clone();
     thread::spawn(move || {
@@ -217,4 +218,67 @@ fn main() {
     tauri::Builder::default().manage(state)
         .invoke_handler(tauri::generate_handler![status, apply, disconnect, preview])
         .run(tauri::generate_context!()).expect("StreamHelper");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore};
+
+    #[test]
+    fn modes_match_android() {
+        for mode in 0..18 {
+            assert_eq!(sizes(mode).unwrap(), [(640,480),(1280,720),(1920,1080)][mode as usize / 6]);
+        }
+        assert!(sizes(18).is_err() && sizes(-1).is_err());
+    }
+
+    #[test]
+    fn loopback_camera() -> Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["streamhelper.local".into()])?;
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone())?;
+        let server = ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())?;
+        let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let state = Shared::default();
+        state.lock().unwrap().preview = true;
+        let shared = state.clone();
+        let task = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            receive(tcp, Arc::new(server), "135790", &shared)
+        });
+        let tcp = TcpStream::connect(address)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(6)))?;
+        let mut tls = StreamOwned::new(ClientConnection::new(Arc::new(client), "streamhelper.local".try_into()?)?, tcp);
+        tls.write_all(b"135790")?;
+        let mut ok = [0];
+        tls.read_exact(&mut ok)?;
+        assert_eq!(ok, [1]);
+        tls.write_all(&(-3_i32).to_be_bytes())?;
+        let frame = include_bytes!("red.h264");
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(100));
+            tls.write_all(&(frame.len() as i32).to_be_bytes())?;
+            tls.write_all(frame)?;
+            tls.flush()?;
+        }
+        state.lock().unwrap().change = Some(8);
+        tls.write_all(&(frame.len() as i32).to_be_bytes())?;
+        tls.write_all(frame)?;
+        let mut command = [0; 4];
+        tls.read_exact(&mut command)?;
+        assert_eq!(i32::from_be_bytes(command), 8);
+        drop(tls);
+        assert!(task.join().unwrap().is_err());
+        let s = state.lock().unwrap();
+        assert_eq!(s.info.mode, Some(2));
+        assert_eq!(s.pixels.len(), 320*240*4);
+        assert!(s.pixels[0] > 210 && s.pixels[2] < 40);
+        Ok(())
+    }
 }

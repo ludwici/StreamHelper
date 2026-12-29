@@ -206,7 +206,6 @@ public class StreamService extends Service {
                         new Handler(Looper.getMainLooper()).post(() -> android.widget.Toast.makeText(this, "Режим недоступен, восстановлены настройки", android.widget.Toast.LENGTH_LONG).show());
                         return;
                     } catch (Exception ignored) {
-                        // Stop the service if the original camera is no longer available.
                     }
                 }
                 fail(e);

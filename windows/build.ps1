@@ -22,6 +22,10 @@ $stream = [IO.File]::Create("$PSScriptRoot/icons/icon.ico")
 $stream.Close()
 cargo build --release
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$env:PATH = "$PSScriptRoot/../softcam/dist/bin/x64;$env:PATH"
+[IO.File]::WriteAllBytes("$PSScriptRoot/src/red.h264", [Convert]::FromBase64String((Get-Content -Raw red.h264.b64)))
+cargo test --release
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $packages = (cargo metadata --format-version 1 | ConvertFrom-Json).packages
 foreach ($pkg in $packages) {
     if (!$pkg.source) { continue }
