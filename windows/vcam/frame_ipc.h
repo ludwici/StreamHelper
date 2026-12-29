@@ -4,8 +4,14 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include <sddl.h>
+#include <objbase.h>
+#include <string>
+#include <cwchar>
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
 
-inline constexpr wchar_t frame_pipe[] = L"\\\\.\\pipe\\StreamHelper.Frame.v1";
+inline constexpr wchar_t frame_pipe[] = L"\\\\.\\pipe\\StreamHelper.Frame.v2";
 inline constexpr uint32_t max_frame = 1920 * 1080 * 3 / 2;
 struct FrameHeader { uint32_t width, height; };
 inline bool valid_frame(FrameHeader h) {
@@ -40,18 +46,114 @@ inline bool pipe_io(HANDLE pipe, void* data, DWORD length, bool write) {
     }
     return true;
 }
-inline bool receive_frame(FrameHeader& h, std::vector<uint8_t>& pixels) {
-    HANDLE pipe = CreateFileW(frame_pipe, GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) return false;
-    bool ok = pipe_io(pipe, &h, sizeof(h), false) && valid_frame(h);
-    if (ok) {
-        pixels.resize(h.width * h.height * 3 / 2);
-        ok = pipe_io(pipe, pixels.data(), DWORD(pixels.size()), false);
-    }
-    CloseHandle(pipe);
-    return ok;
+struct BrokerIdentity { wchar_t sid[184]; };
+struct FrameRequest { wchar_t mapping[128]; };
+struct FrameResponse { FrameHeader header; uint32_t shared; };
+
+inline bool valid_mapping(const wchar_t* name) {
+    constexpr wchar_t global[] = L"Global\\StreamHelper.Frame.";
+    constexpr wchar_t local[] = L"Local\\StreamHelper.Frame.";
+    const wchar_t* guid = nullptr;
+    if (!wcsncmp(name, global, _countof(global)-1)) guid = name + _countof(global)-1;
+    if (!wcsncmp(name, local, _countof(local)-1)) guid = name + _countof(local)-1;
+    if (!guid || wcslen(guid) != 38 || guid[0] != L'{' || guid[37] != L'}') return false;
+    GUID parsed{};
+    return SUCCEEDED(CLSIDFromString(guid, &parsed));
 }
+
+// A camera running as a Windows service creates the global paging-file section.
+// The desktop opens it with its own user SID. No on-disk video file is created.
+class FrameReader {
+    HANDLE section = nullptr;
+    uint8_t* view = nullptr;
+    std::wstring identity;
+    FrameRequest request{};
+    std::vector<uint8_t> fallback;
+    bool shared = false;
+
+    void reset() {
+        if (view) UnmapViewOfFile(view);
+        if (section) CloseHandle(section);
+        view = nullptr;
+        section = nullptr;
+        request = {};
+    }
+
+    void prepare(const wchar_t* sid) {
+        if (identity == sid) return;
+        reset();
+        identity = sid;
+        PSID parsed = nullptr;
+        if (!ConvertStringSidToSidW(sid, &parsed)) return;
+        LPWSTR canonical = nullptr;
+        BOOL converted = ConvertSidToStringSidW(parsed, &canonical);
+        LocalFree(parsed);
+        if (!converted) return;
+        std::wstring acl = L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;OW)(A;;GRGW;;;";
+        acl += canonical;
+        acl += L")";
+        LocalFree(canonical);
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return;
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        GUID guid{};
+        wchar_t suffix[40]{};
+        if (SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid, suffix, _countof(suffix))) {
+            for (const wchar_t* prefix : {L"Global\\StreamHelper.Frame.", L"Local\\StreamHelper.Frame."}) {
+                std::wstring name = std::wstring(prefix) + suffix;
+                section = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, max_frame, name.c_str());
+                if (section && GetLastError() != ERROR_ALREADY_EXISTS) {
+                    view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_READ, 0, 0, max_frame));
+                    if (view) {
+                        wcscpy_s(request.mapping, name.c_str());
+                        break;
+                    }
+                }
+                if (section) CloseHandle(section);
+                section = nullptr;
+            }
+        }
+        LocalFree(sd);
+    }
+
+public:
+    FrameReader() = default;
+    FrameReader(const FrameReader&) = delete;
+    FrameReader& operator=(const FrameReader&) = delete;
+    ~FrameReader() { reset(); }
+    bool used_shared_memory() const { return shared; }
+
+    const uint8_t* read(FrameHeader& h, bool allow_shared = true) {
+        shared = false;
+        h = {};
+        HANDLE pipe = CreateFileW(frame_pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) return nullptr;
+        BrokerIdentity broker{};
+        FrameResponse response{};
+        const uint8_t* pixels = nullptr;
+        if (pipe_io(pipe, &broker, sizeof(broker), false)) {
+            broker.sid[_countof(broker.sid)-1] = 0;
+            if (allow_shared) prepare(broker.sid);
+            FrameRequest outgoing = allow_shared ? request : FrameRequest{};
+            if (pipe_io(pipe, &outgoing, sizeof(outgoing), true) &&
+                pipe_io(pipe, &response, sizeof(response), false) &&
+                valid_frame(response.header)) {
+                h = response.header;
+                if (response.shared == 1 && view && allow_shared) {
+                    shared = true;
+                    pixels = view;
+                } else if (response.shared == 0) {
+                    fallback.resize(size_t(h.width)*h.height*3/2);
+                    if (pipe_io(pipe, fallback.data(), DWORD(fallback.size()), false)) pixels = fallback.data();
+                }
+            }
+        }
+        CloseHandle(pipe);
+        if (!pixels) h = {};
+        return pixels;
+    }
+};
 inline void scale_plane(const uint8_t* src, unsigned sw, unsigned sh,
     uint8_t* dst, unsigned dw, unsigned dh, unsigned stride, unsigned step) {
     if (sw == dw && sh == dh) {
@@ -82,14 +184,20 @@ inline void scale_plane(const uint8_t* src, unsigned sw, unsigned sh,
 }
 inline void make_nv12(uint8_t* out, unsigned w, unsigned h, unsigned stride,
     FrameHeader in, const uint8_t* pixels) {
-    memset(out, 16, size_t(stride)*h);
-    memset(out + size_t(stride)*h, 128, size_t(stride)*h/2);
-    if (!pixels || !valid_frame(in)) return;
+    if (!pixels || !valid_frame(in)) {
+        memset(out, 16, size_t(stride)*h);
+        memset(out + size_t(stride)*h, 128, size_t(stride)*h/2);
+        return;
+    }
     unsigned dw = w, dh = h;
     if (uint64_t(in.width)*h > uint64_t(w)*in.height)
         dh = (unsigned(uint64_t(w)*in.height/in.width)) & ~1u;
     else
         dw = (unsigned(uint64_t(h)*in.width/in.height)) & ~1u;
+    if (dw != w || dh != h || stride != w) {
+        memset(out, 16, size_t(stride)*h);
+        memset(out + size_t(stride)*h, 128, size_t(stride)*h/2);
+    }
     if (!dw || !dh) return;
     unsigned left = ((w-dw)/2)&~1u, top = ((h-dh)/2)&~1u;
     unsigned area = in.width*in.height;

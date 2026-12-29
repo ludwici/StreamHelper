@@ -21,8 +21,8 @@ shutil.copyfile(root / "frame_ipc.h", sample / "frame_ipc.h")
 replace("MediaStream.cpp", '#include "MediaSource.h"', '#include "MediaSource.h"\n#include "frame_ipc.h"')
 replace("MediaStream.h", "FrameGenerator _generator;", """UINT32 _width = 1920, _height = 1080;
     LONGLONG _duration = 333333, _next = 0;
-    std::vector<uint8_t> _pixels;""")
-replace("MediaStream.h", "#pragma once", "#pragma once\n#include <vector>")
+    FrameReader _reader;""")
+replace("MediaStream.h", "#pragma once", "#pragma once\n#include <vector>\n#include \"frame_ipc.h\"")
 method("MediaStream.cpp", "HRESULT MediaStream::Initialize", "HRESULT MediaStream::Start", r'''HRESULT MediaStream::Initialize(IMFMediaSource* source, int index)
 {
     RETURN_HR_IF_NULL(E_POINTER, source);
@@ -114,8 +114,8 @@ method("MediaStream.cpp", "STDMETHODIMP MediaStream::RequestSample", "// IMFMedi
     BYTE* out = nullptr;
     RETURN_IF_FAILED(buffer->Lock(&out, nullptr, nullptr));
     FrameHeader h{};
-    bool available = receive_frame(h, _pixels);
-    make_nv12(out, _width, _height, _width, h, available ? _pixels.data() : nullptr);
+    const uint8_t* pixels = _reader.read(h);
+    make_nv12(out, _width, _height, _width, h, pixels);
     RETURN_IF_FAILED(buffer->Unlock());
     RETURN_IF_FAILED(buffer->SetCurrentLength(size));
     RETURN_IF_FAILED(sample->AddBuffer(buffer.get()));

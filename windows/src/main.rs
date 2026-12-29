@@ -20,6 +20,7 @@ extern "C" {
     fn frame_start();
     fn frame_publish(pixels: *const u8, width: u32, height: u32);
     fn frame_clear();
+    fn frame_transport() -> i32;
     #[cfg(test)]
     fn frame_test() -> i32;
     #[cfg(test)]
@@ -55,6 +56,7 @@ struct Info {
     available: u32,
     applying: bool,
     notice: String,
+    transport: i32,
 }
 #[derive(Default)]
 struct Session {
@@ -68,7 +70,9 @@ type Shared = Arc<Mutex<Session>>;
 
 #[tauri::command]
 fn status(state: tauri::State<Shared>) -> Info {
-    state.lock().unwrap().info.clone()
+    let mut info = state.lock().unwrap().info.clone();
+    info.transport = unsafe { frame_transport() };
+    info
 }
 #[tauri::command]
 fn apply(state: tauri::State<Shared>, mode: i32) {
@@ -128,18 +132,43 @@ fn rotate_i420(src: &[u8], dst: &mut [u8], w: usize, h: usize, rotation: i32) {
     rotate_plane(&src[luma+chroma..], &mut dst[luma+chroma..], w/2, h/2, rotation);
 }
 
-fn preview_frame(p: &mut Vec<u8>, bgr: &[u8], w: usize, h: usize) {
-    let step = w.max(h).div_ceil(960);
-    let pw = w.div_ceil(step);
-    let ph = h.div_ceil(step);
-    p.reserve(8 + pw * ph * 4);
-    p.extend_from_slice(&(pw as u32).to_le_bytes());
-    p.extend_from_slice(&(ph as u32).to_le_bytes());
-    for row in bgr.chunks_exact(w*3).step_by(step) {
-        for pixel in row.chunks_exact(3).step_by(step) {
-            p.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+fn downsample_plane(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
+    for y in 0..h/2 {
+        for x in 0..w/2 {
+            let a = y*2*w + x*2;
+            dst[y*(w/2)+x] = ((src[a] as u16 + src[a+1] as u16
+                + src[a+w] as u16 + src[a+w+1] as u16 + 2)/4) as u8;
         }
     }
+}
+
+fn preview_frame(p: &mut Vec<u8>, planes: &[u8], w: usize, h: usize,
+                 small: &mut Vec<u8>, bgr: &mut Vec<u8>) -> Result<()> {
+    let (w, h, planes) = if w.max(h) > 960 {
+        let area = w*h;
+        small.resize(area*3/8, 0);
+        let (y, uv) = small.split_at_mut(area/4);
+        let (u, v) = uv.split_at_mut(area/16);
+        downsample_plane(&planes[..area], y, w, h);
+        downsample_plane(&planes[area..area*5/4], u, w/2, h/2);
+        downsample_plane(&planes[area*5/4..], v, w/2, h/2);
+        (w/2, h/2, small.as_slice())
+    } else {
+        (w, h, planes)
+    };
+    let (y, uv) = planes.split_at(w*h);
+    let (u, v) = uv.split_at(w*h/4);
+    let planar = YuvPlanarImage {
+        y_plane: y, y_stride: w as u32,
+        u_plane: u, u_stride: (w/2) as u32,
+        v_plane: v, v_stride: (w/2) as u32,
+        width: w as u32, height: h as u32,
+    };
+    bgr.resize(w*h*3, 0);
+    yuv420_to_bgr(&planar, bgr, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
+    p.clear();
+    jpeg_encoder::Encoder::new(p, 80).encode(bgr, w as u16, h as u16, jpeg_encoder::ColorType::Bgr)?;
+    Ok(())
 }
 
 fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shared) -> Result<()> {
@@ -190,6 +219,8 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
     let mut rotation = 0;
     let mut rotated = Vec::new();
     let mut bgr = Vec::new();
+    let mut small = Vec::new();
+    let mut preview_jpeg = Vec::new();
     let mut packet = Vec::new();
     let mut frames = 0;
     let mut mark = Instant::now();
@@ -314,21 +345,14 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
         if !draw {
             continue;
         }
-        let (y, chroma) = planes.split_at(w*h);
-        let (u,v) = chroma.split_at(w*h/4);
-        let planar = YuvPlanarImage {
-            y_plane: y, y_stride: w as u32,
-            u_plane: u, u_stride: (w/2) as u32,
-            v_plane: v, v_stride: (w/2) as u32,
-            width: w as u32, height: h as u32,
-        };
-        bgr.resize(w*h*3, 0);
-        yuv420_to_bgr(&planar, &mut bgr, w as u32 * 3, YuvRange::Limited, YuvStandardMatrix::Bt709)?;
-        let mut s = state.lock().unwrap();
-        if draw && s.preview {
-            last = Instant::now();
-            preview_frame(&mut s.pixels, &bgr, w, h);
+        if preview_frame(&mut preview_jpeg, planes, w, h, &mut small, &mut bgr).is_ok() {
+            let mut s = state.lock().unwrap();
+            if s.preview {
+                last = Instant::now();
+                std::mem::swap(&mut s.pixels, &mut preview_jpeg);
+            }
         }
+
     }
 }
 
@@ -494,10 +518,12 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.info.mode, Some(20));
         assert_eq!(s.info.available, 1<<2 | 1<<8);
-        assert_eq!(u32::from_le_bytes(s.pixels[..4].try_into().unwrap()), 480);
-        assert_eq!(u32::from_le_bytes(s.pixels[4..8].try_into().unwrap()), 640);
-        assert_eq!(s.pixels.len(), 8+640*480*4);
-        assert!(s.pixels[8] > 210 && s.pixels[10] < 40);
+        let mut jpeg = jpeg_decoder::Decoder::new(s.pixels.as_slice());
+        let rgb = jpeg.decode()?;
+        let info = jpeg.info().unwrap();
+        assert_eq!((info.width, info.height), (480, 640));
+        assert!(s.pixels.len() < 640*480);
+        assert!(rgb[0] > 210 && rgb[2] < 40);
         Ok(())
     }
 }

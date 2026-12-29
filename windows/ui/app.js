@@ -23,17 +23,21 @@ async function preview(id) {
   if (epoch !== id) return
   const pixels = await invoke('preview', {enabled:true})
   if (epoch !== id) return
-  if (pixels.byteLength >= 8) {
-    const view = new DataView(pixels)
-    const w = view.getUint32(0,true), h = view.getUint32(4,true)
-    if (w && h && pixels.byteLength === 8 + w*h*4) {
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w
-        canvas.height = h
+  if (pixels.byteLength > 0) {
+    try {
+      const image = await createImageBitmap(new Blob([pixels], {type:'image/jpeg'}))
+      if (epoch === id) {
+        if (canvas.width !== image.width || canvas.height !== image.height) {
+          canvas.width = image.width
+          canvas.height = image.height
+        }
+        canvas.getContext('2d').drawImage(image,0,0)
+        el('placeholder').hidden = true
+        canvas.hidden = false
       }
-      canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pixels,8),w,h),0,0)
-      el('placeholder').hidden = true
-      canvas.hidden = false
+      image.close()
+    } catch (_) {
+      // A malformed preview must not interrupt the video device or future polling.
     }
   }
   setTimeout(() => preview(id),100)
@@ -129,6 +133,7 @@ async function poll() {
   }
   fieldset.disabled = mode===null || s.applying || pending
   el('notice').textContent = s.notice
+  el('transport').textContent = ['Камера не используется', 'Локальный вывод: общая память', 'Локальный вывод: резервный IPC'][s.transport] ?? ''
   if (mode!==null) {
     const [w,h]=[[640,480],[1280,720],[1920,1080]][Math.floor(mode%18/6)]
     el('stats').textContent = (mode>=18?h+' × '+w:w+' × '+h)+' · '+s.fps+' FPS'
