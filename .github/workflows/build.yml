@@ -26,3 +26,31 @@ jobs:
           name: StreamHelper-Windows-x64
           path: windows/Output/StreamHelper-Setup.exe
           if-no-files-found: error
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build and verify APK
+        working-directory: android
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            printf '%s' "$KEYSTORE" | base64 -d > streamhelper.jks
+          fi
+          gradle assembleRelease
+          cp build/outputs/apk/release/*.apk StreamHelper.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify StreamHelper.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StreamHelper-Android
+          path: android/StreamHelper.apk
+          if-no-files-found: error
