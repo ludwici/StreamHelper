@@ -12,7 +12,7 @@ final class Pairing {
             throw new IllegalArgumentException();
         }
         String[] fields = value.split(":", -1);
-        if (fields.length != 4 || !"SH2".equals(fields[0]) || !fields[2].matches("[0-9A-F]{64}") || !fields[3].matches("[0-9A-F]{32}")) {
+        if (fields.length != 4 || !"SH3".equals(fields[0]) || !fields[2].matches("[0-9A-F]{64}") || !fields[3].matches("[0-9A-F]{32}")) {
             throw new IllegalArgumentException();
         }
         hosts = fields[1].split(",", -1);

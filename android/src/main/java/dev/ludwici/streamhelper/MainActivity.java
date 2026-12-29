@@ -17,7 +17,10 @@ public class MainActivity extends Activity {
     private boolean scanPending;
     private TextView status;
     private Button connect;
-    private Spinner quality, fps;
+    private Spinner quality, fps, orientation;
+    private TextView modeHint;
+    private int revision = -1;
+    private boolean wasLive;
     private CheckBox selfie;
     private boolean dimmed;
     private int shown = -1;
@@ -27,9 +30,18 @@ public class MainActivity extends Activity {
             boolean live = StreamService.running;
             status.setText(StreamService.status);
             connect.setText(live ? "Остановить" : "Сканировать QR-код");
-            if (live && shown != StreamService.mode) {
+            if (live && (revision != StreamService.revision || !wasLive) && !StreamService.applying) {
+                revision = StreamService.revision;
                 select(StreamService.mode);
             }
+            wasLive = live;
+            boolean enabled = !live || !StreamService.applying;
+            quality.setEnabled(enabled);
+            fps.setEnabled(enabled);
+            orientation.setEnabled(enabled);
+            selfie.setEnabled(enabled);
+            modeHint.setText((StreamService.available & (1 << (quality.getSelectedItemPosition() * 6 + 4 + (selfie.isChecked() ? 1 : 0)))) == 0
+                    ? "60 FPS недоступны для этой камеры и разрешения" : "FPS могут снижаться при слабом освещении");
             if (!live && dimmed) {
                 dim(false);
             }
@@ -39,13 +51,14 @@ public class MainActivity extends Activity {
 
     private void select(int mode) {
         shown = mode;
-        quality.setSelection(mode / 6);
+        quality.setSelection(CameraModes.base(mode) / 6);
+        orientation.setSelection(mode / 18);
         fps.setSelection(mode / 2 % 3);
         selfie.setChecked(mode % 2 == 1);
     }
 
     private int mode() {
-        return quality.getSelectedItemPosition() * 6 + fps.getSelectedItemPosition() * 2 + (selfie.isChecked() ? 1 : 0);
+        return quality.getSelectedItemPosition() * 6 + fps.getSelectedItemPosition() * 2 + (selfie.isChecked() ? 1 : 0) + orientation.getSelectedItemPosition() * 18;
     }
 
     private int dp(int units) {
@@ -98,7 +111,7 @@ public class MainActivity extends Activity {
         setContentView(scroll);
         label("StreamHelper", 30, -1).setTypeface(Typeface.DEFAULT_BOLD);
         status = label(StreamService.status, 16, MINT);
-        label("Подключение по Wi-Fi", 14, 0xffa2b7ca);
+        label("Телефон и ПК должны быть в одной сети Wi-Fi", 14, 0xffa2b7ca);
         connect = button("Сканировать QR-код", v -> {
             if (StreamService.running) {
                 stopService(new Intent(this, StreamService.class));
@@ -110,27 +123,64 @@ public class MainActivity extends Activity {
         });
         connect.setBackgroundColor(MINT);
         connect.setTextColor(0xff101822);
-        label("Видео   /   положи телефон горизонтально", 14, 0xffa2b7ca);
+        label("Видео", 14, 0xffa2b7ca);
         quality = choices("640 × 480", "1280 × 720", "1920 × 1080");
         fps = choices("15 FPS", "30 FPS", "60 FPS");
+        orientation = choices("Горизонтальная", "Вертикальная");
         selfie = add(new CheckBox(this));
         selfie.setText("Фронтальная камера");
-        select(StreamService.mode);
-        button("Применить параметры", v -> {
-            if (StreamService.running) {
-                shown = -1;
-                startService(new Intent(this, StreamService.class).setAction("apply").putExtra("mode", mode()));
-            } else {
-                Toast.makeText(this, "Параметры применятся при подключении", Toast.LENGTH_SHORT).show();
+        fps.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, new String[]{"15 FPS", "30 FPS", "60 FPS"}) {
+            @Override
+            public boolean areAllItemsEnabled() { return false; }
+            @Override
+            public boolean isEnabled(int i) {
+                int candidate = quality.getSelectedItemPosition() * 6 + i * 2 + (selfie.isChecked() ? 1 : 0);
+                return CameraModes.supported(StreamService.available, candidate);
             }
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                View view = super.getDropDownView(position, convertView, parent);
+                view.setAlpha(isEnabled(position) ? 1f : .4f);
+                return view;
+            }
+        });
+        modeHint = label("", 14, 0xffa2b7ca);
+        select(StreamService.mode);
+        AdapterView.OnItemSelectedListener listener = new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                ui.removeCallbacks(applySelection);
+                ui.post(applySelection);
+            }
+            public void onNothingSelected(AdapterView<?> parent) {}
+        };
+        quality.setOnItemSelectedListener(listener);
+        fps.setOnItemSelectedListener(listener);
+        orientation.setOnItemSelectedListener(listener);
+        selfie.setOnCheckedChangeListener((v, checked) -> {
+            ui.removeCallbacks(applySelection);
+            ui.post(applySelection);
         });
         button("Затемнить экран", v -> {
             if (StreamService.running) {
                 dim(true);
             }
         });
-        label("После начала передачи можно заблокировать телефон кнопкой питания. Остановить камеру можно из уведомления.", 14, 0xffa2b7ca);
+
     }
+
+    private final Runnable applySelection = () -> {
+        if (quality == null || orientation == null || fps == null || selfie == null || mode() == shown) {
+            return;
+        }
+        int desired = CameraModes.nearest(StreamService.available, mode());
+        if (desired < 0) {
+            return;
+        }
+        select(desired);
+        if (StreamService.running && !StreamService.applying) {
+            startService(new Intent(this, StreamService.class).setAction("apply").putExtra("mode", desired));
+        }
+    };
 
     private void scan() {
         try {
@@ -237,6 +287,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         ui.removeCallbacks(refresh);
+        ui.removeCallbacks(applySelection);
         super.onPause();
     }
 }

@@ -17,8 +17,24 @@ import javax.net.ssl.*;
 public class StreamService extends Service {
     static volatile boolean running;
     static volatile int mode = 8;
+    static volatile int available = CameraModes.ALL;
+    static volatile int revision;
+    static volatile boolean applying;
+    private CameraModes modes;
+    private int activeMode = -1;
+    private int starting = -1;
+    private int sensorRotation = 90;
+    private int rejected = -1;
     static volatile String status = "Камера выключена";
-    private final BlockingQueue<byte[]> packets = new ArrayBlockingQueue<>(3);
+    private static final class Packet {
+        final byte[] frame;
+        final int[] control;
+        Packet(byte[] frame, int[] control) {
+            this.frame = frame;
+            this.control = control;
+        }
+    }
+    private final BlockingQueue<Packet> packets = new ArrayBlockingQueue<>(3);
     private final HandlerThread thread = new HandlerThread("Camera");
     private Handler handler;
     private CameraStream capture;
@@ -66,6 +82,7 @@ public class StreamService extends Service {
                 .setOngoing(true).addAction(new Notification.Action.Builder(null, "Остановить", stop).build()).build());
         running = true;
         mode = pending = desired;
+        applying = true;
         status = "Подключение…";
         cpu = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StreamHelper:camera");
         wifi = getApplicationContext().getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "StreamHelper:video");
@@ -124,6 +141,16 @@ public class StreamService extends Service {
     }
 
     private void connect(Pairing pairing) {
+        try {
+            modes = CameraModes.discover(this);
+            available = modes.mask();
+            if (available == 0) {
+                throw new IOException("Нет поддерживаемых режимов камеры H.264");
+            }
+        } catch (Exception e) {
+            fail(e);
+            return;
+        }
         IOException last = null;
         for (String host : pairing.hosts) {
             if (closed) {
@@ -172,7 +199,7 @@ public class StreamService extends Service {
                                     }
                                 });
                             } else if (command == -3) {
-                                status = "В эфире   •   " + description;
+                                status = "В эфире   •   до " + CameraModes.fps(mode) + " FPS";
                             } else {
                                 change(command);
                             }
@@ -200,12 +227,14 @@ public class StreamService extends Service {
     private void write(DataOutputStream out) {
         try {
             while (!closed) {
-                byte[] packet = packets.take();
-                if (packet.length == 1) {
-                    out.writeInt(-1 - packet[0]);
+                Packet packet = packets.take();
+                if (packet.control != null) {
+                    for (int value : packet.control) {
+                        out.writeInt(value);
+                    }
                 } else {
-                    out.writeInt(packet.length);
-                    out.write(packet);
+                    out.writeInt(packet.frame.length);
+                    out.write(packet.frame);
                 }
                 out.flush();
             }
@@ -217,49 +246,99 @@ public class StreamService extends Service {
     }
 
     private void change(int value) {
-        if (value < 0 || value >= 18 || closed) {
+        if (value < 0 || value >= 36 || closed) {
             return;
         }
         pending = value;
-        handler.post(() -> {
-            if (!connected || closed || pending != value || (mode == value && capture != null)) {
-                return;
-            }
-            int previous = mode;
-            boolean fallback = capture != null;
-            try {
-                if (capture != null) {
-                    capture.close();
-                }
-                capture = new CameraStream(this, handler);
-                capture.start(value);
-            } catch (Exception e) {
-                capture.close();
-                if (fallback) {
-                    try {
-                        pending = previous;
-                        capture = new CameraStream(this, handler);
-                        capture.start(previous);
-                        new Handler(Looper.getMainLooper()).post(() -> android.widget.Toast.makeText(this, "Режим недоступен, восстановлены настройки", android.widget.Toast.LENGTH_LONG).show());
-                        return;
-                    } catch (Exception ignored) {
-                    }
-                }
-                fail(e);
-            }
-        });
+        applying = true;
+        handler.post(this::applyPending);
     }
 
-    void ready(int value, String description) {
-        mode = value;
+    private void applyPending() {
+        if (!connected || closed || starting != -1) {
+            return;
+        }
+        int value = pending;
+        if (!CameraModes.supported(available, value)) {
+            rejected = value;
+            value = activeMode >= 0 ? mode : CameraModes.nearest(available, value);
+            if (value < 0) {
+                fail(new IOException("Нет доступного режима камеры"));
+                return;
+            }
+            pending = value;
+        }
+        int base = CameraModes.base(value);
+        if (activeMode == base && capture != null) {
+            publish(value);
+            capture.sync();
+            return;
+        }
+        if (capture != null) {
+            capture.close();
+        }
+        activeMode = -1;
+        starting = base;
+        capture = new CameraStream(this, handler);
+        try {
+            capture.start(base, modes.profiles[base]);
+        } catch (Exception e) {
+            captureFailed(capture, e);
+        }
+    }
+
+    void captureFailed(CameraStream source, Exception error) {
+        if (source != capture || closed) {
+            return;
+        }
+        android.util.Log.e("StreamHelper", "Camera mode " + starting, error);
+        if (starting < 0) {
+            fail(error);
+            return;
+        }
+        rejected = starting + (pending >= 18 ? 18 : 0);
+        available &= ~(1 << starting);
+        capture.close();
+        capture = null;
+        starting = -1;
+        if (!CameraModes.supported(available, pending)) {
+            pending = CameraModes.supported(available, mode) ? mode : CameraModes.nearest(available, pending);
+        }
+        if (pending < 0) {
+            fail(error);
+        } else {
+            handler.post(this::applyPending);
+        }
+    }
+
+    void ready(int value, int rotation, String description) {
+        activeMode = value;
+        starting = -1;
+        sensorRotation = rotation;
         this.description = description;
-        status = "Ожидаю подтверждения видео от ПК…";
+        if (CameraModes.base(pending) != value) {
+            handler.post(this::applyPending);
+            return;
+        }
+        publish(pending);
+    }
+
+    private void publish(int value) {
+        mode = value;
+        revision++;
+        applying = false;
+        status = rejected >= 0 ? "Режим недоступен · " + CameraModes.fps(rejected) + " FPS. Выбран доступный режим"
+                : "Ожидаю подтверждения видео от ПК…";
         packets.clear();
-        packets.add(new byte[]{(byte) value});
+        packets.add(new Packet(null, new int[]{-100, available, -101, sensorRotation, -102, rejected, -1 - mode}));
+        rejected = -1;
     }
 
     boolean send(byte[] frame) {
-        return packets.offer(frame);
+        if (starting >= 0 || activeMode < 0 || CameraModes.base(mode) != activeMode) {
+            return false;
+        }
+        return packets.offer(new Packet(frame, null));
     }
 
     synchronized void fail(Exception e) {
@@ -277,6 +356,7 @@ public class StreamService extends Service {
         }
         closed = true;
         running = false;
+        applying = false;
         if (writer != null) {
             writer.interrupt();
         }

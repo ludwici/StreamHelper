@@ -2,7 +2,10 @@ package dev.ludwici.streamhelper;
 
 import android.annotation.SuppressLint;
 import android.hardware.camera2.*;
-import android.hardware.camera2.params.StreamConfigurationMap;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
+import android.graphics.Rect;
 import android.media.*;
 import android.os.*;
 import android.util.Range;
@@ -29,100 +32,79 @@ final class CameraStream implements AutoCloseable {
     }
 
     @SuppressLint("MissingPermission")
-    void start(int mode) throws Exception {
+    void start(int mode, CameraModes.Profile profile) throws Exception {
+        int w = CameraModes.width(mode), h = CameraModes.height(mode), fps = CameraModes.fps(mode);
         CameraManager manager = owner.getSystemService(CameraManager.class);
-        int lens = mode % 2 == 0 ? CameraCharacteristics.LENS_FACING_BACK : CameraCharacteristics.LENS_FACING_FRONT;
-        int w = new int[]{640, 1280, 1920}[mode / 6];
-        int h = new int[]{480, 720, 1080}[mode / 6];
-        int fps = new int[]{15, 30, 60}[mode / 2 % 3];
-        for (String id : manager.getCameraIdList()) {
-            CameraCharacteristics c = manager.getCameraCharacteristics(id);
-            if (!Objects.equals(c.get(CameraCharacteristics.LENS_FACING), lens)) {
-                continue;
-            }
-            StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            Size size = new Size(w, h);
-            if (map == null || !Arrays.asList(map.getOutputSizes(MediaCodec.class)).contains(size)) {
-                continue;
-            }
-            if (map.getOutputMinFrameDuration(MediaCodec.class, size) * fps > 1_030_000_000L) {
-                continue;
-            }
-            Range<Integer> best = null;
-            for (Range<Integer> r : c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)) {
-                if (r.getUpper() == fps && (best == null || r.getLower() > best.getLower())) {
-                    best = r;
-                }
-            }
-            if (best == null && fps == 15) {
-                for (Range<Integer> r : c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)) {
-                    if (r.contains(fps) && (best == null || r.getUpper() < best.getUpper())) {
-                        best = r;
-                    }
-                }
-            }
-            if (best == null) {
-                continue;
-            }
-            Range<Integer> range = best;
-            configure(w, h, fps);
-            manager.openCamera(id, new CameraDevice.StateCallback() {
-                public void onOpened(CameraDevice device) {
-                    if (closed) {
-                        device.close();
-                        return;
-                    }
-                    camera = device;
-                    try {
-                        CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                        request.addTarget(input);
-                        request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range);
-                        device.createCaptureSession(Collections.singletonList(input), new CameraCaptureSession.StateCallback() {
-                            public void onConfigured(CameraCaptureSession s) {
-                                if (closed) {
-                                    s.close();
-                                    return;
-                                }
-                                session = s;
-                                try {
-                                    owner.ready(mode, w + " × " + h + "   •   до " + fps + " FPS");
-                                    s.setRepeatingRequest(request.build(), null, handler);
-                                } catch (Exception e) {
-                                    fail(e);
-                                }
-                            }
-
-                            public void onConfigureFailed(CameraCaptureSession s) {
-                                fail(new IOException("Режим недоступен"));
-                            }
-                        }, handler);
-                    } catch (Exception e) {
-                        fail(e);
-                    }
-                }
-
-                public void onDisconnected(CameraDevice device) {
+        configure(w, h, fps, profile.encoder);
+        manager.openCamera(profile.camera, new CameraDevice.StateCallback() {
+            public void onOpened(CameraDevice device) {
+                if (closed) {
                     device.close();
-                    fail(new IOException("Камера отключена"));
+                    return;
                 }
+                camera = device;
+                try {
+                    CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                    request.addTarget(input);
+                    request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                    request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, profile.range);
+                    Integer regions = profile.characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+                    Rect sensor = profile.characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                    if (regions != null && regions > 0 && sensor != null) {
+                        Rect center = new Rect(sensor);
+                        center.inset(sensor.width() / 5, sensor.height() / 5);
+                        request.set(CaptureRequest.CONTROL_AE_REGIONS, new MeteringRectangle[]{
+                                new MeteringRectangle(center, MeteringRectangle.METERING_WEIGHT_MAX)});
+                    }
+                    SessionConfiguration configuration = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+                            Collections.singletonList(new OutputConfiguration(input)), task -> handler.post(task),
+                            new CameraCaptureSession.StateCallback() {
+                        public void onConfigured(CameraCaptureSession s) {
+                            if (closed) {
+                                s.close();
+                                return;
+                            }
+                            session = s;
+                            try {
+                                s.setRepeatingRequest(request.build(), null, handler);
+                                Integer orientation = profile.characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                                owner.ready(mode, orientation == null ? 90 : orientation, w + " × " + h + "   •   до " + fps + " FPS");
+                            } catch (Exception e) {
+                                fail(e);
+                            }
+                        }
 
-                public void onError(CameraDevice device, int error) {
-                    device.close();
-                    fail(new IOException("Ошибка камеры " + error));
+                        public void onConfigureFailed(CameraCaptureSession s) {
+                            s.close();
+                            fail(new IOException("Камера отклонила режим"));
+                        }
+                    });
+                    configuration.setSessionParameters(request.build());
+                    device.createCaptureSession(configuration);
+                } catch (Exception e) {
+                    fail(e);
                 }
-            }, handler);
-            return;
-        }
-        throw new IOException("Режим недоступен. Попробуй 720p / 30 FPS");
+            }
+
+            public void onDisconnected(CameraDevice device) {
+                device.close();
+                fail(new IOException("Камера отключена"));
+            }
+
+            public void onError(CameraDevice device, int error) {
+                device.close();
+                fail(new IOException("Ошибка камеры " + error));
+            }
+        }, handler);
     }
 
     private void fail(Exception e) {
         if (!closed) {
-            owner.fail(e);
+            owner.captureFailed(this, e);
         }
     }
 
-    private void configure(int w, int h, int fps) throws IOException {
+    private void configure(int w, int h, int fps, String codecName) throws IOException {
         MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(900000, w * h * fps / 7));
@@ -131,16 +113,7 @@ final class CameraStream implements AutoCloseable {
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         f.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (codec.isEncoder() && codec.isHardwareAccelerated() && Arrays.asList(codec.getSupportedTypes()).contains("video/avc")
-                    && codec.getCapabilitiesForType("video/avc").getVideoCapabilities().areSizeAndRateSupported(w, h, fps)) {
-                encoder = MediaCodec.createByCodecName(codec.getName());
-                break;
-            }
-        }
-        if (encoder == null) {
-            throw new IOException("Нет аппаратного H.264 для этого режима");
-        }
+        encoder = MediaCodec.createByCodecName(codecName);
         encoder.setCallback(new MediaCodec.Callback() {
             public void onInputBufferAvailable(MediaCodec codec, int index) {}
             public void onError(MediaCodec codec, MediaCodec.CodecException e) {

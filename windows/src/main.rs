@@ -64,6 +64,9 @@ struct Info {
     mode: Option<i32>,
     fps: u32,
     revision: u32,
+    available: u32,
+    applying: bool,
+    notice: String,
 }
 #[derive(Default)]
 struct Session {
@@ -82,8 +85,10 @@ fn status(state: tauri::State<Shared>) -> Info {
 #[tauri::command]
 fn apply(state: tauri::State<Shared>, mode: i32) {
     let mut s = state.lock().unwrap();
-    if s.info.mode.is_some() && (0..18).contains(&mode) {
+    if s.info.mode.is_some() && (0..36).contains(&mode) && mode_supported(s.info.available, mode) {
         s.change = Some(mode);
+        s.info.applying = true;
+        s.info.notice.clear();
     }
 }
 #[tauri::command]
@@ -101,8 +106,52 @@ fn preview(state: tauri::State<Shared>, enabled: bool) -> tauri::ipc::Response {
 }
 
 fn sizes(mode: i32) -> Result<(usize, usize)> {
-    ensure!((0..18).contains(&mode), "Неизвестный режим");
-    Ok([(640, 480), (1280, 720), (1920, 1080)][mode as usize / 6])
+    ensure!((0..36).contains(&mode), "Неизвестный режим");
+    Ok([(640, 480), (1280, 720), (1920, 1080)][mode as usize % 18 / 6])
+}
+
+fn mode_supported(mask: u32, mode: i32) -> bool {
+    (0..36).contains(&mode) && mask & (1 << (mode % 18)) != 0
+}
+
+fn rotate_plane(src: &[u8], dst: &mut [u8], w: usize, h: usize, rotation: i32) {
+    for y0 in (0..h).step_by(16) {
+        for x0 in (0..w).step_by(16) {
+            for y in y0..(y0 + 16).min(h) {
+                for x in x0..(x0 + 16).min(w) {
+                    let offset = match rotation {
+                        90 => x*h + h-1-y,
+                        270 => (w-1-x)*h + y,
+                        180 => (h-1-y)*w + w-1-x,
+                        _ => y*w+x,
+                    };
+                    dst[offset] = src[y*w+x];
+                }
+            }
+        }
+    }
+}
+
+fn rotate_i420(src: &[u8], dst: &mut [u8], w: usize, h: usize, rotation: i32) {
+    let luma = w*h;
+    let chroma = luma/4;
+    rotate_plane(&src[..luma], &mut dst[..luma], w, h, rotation);
+    rotate_plane(&src[luma..luma+chroma], &mut dst[luma..luma+chroma], w/2, h/2, rotation);
+    rotate_plane(&src[luma+chroma..], &mut dst[luma+chroma..], w/2, h/2, rotation);
+}
+
+fn preview_frame(p: &mut Vec<u8>, bgr: &[u8], w: usize, h: usize) {
+    let step = w.max(h).div_ceil(960);
+    let pw = w.div_ceil(step);
+    let ph = h.div_ceil(step);
+    p.reserve(8 + pw * ph * 4);
+    p.extend_from_slice(&(pw as u32).to_le_bytes());
+    p.extend_from_slice(&(ph as u32).to_le_bytes());
+    for row in bgr.chunks_exact(w*3).step_by(step) {
+        for pixel in row.chunks_exact(3).step_by(step) {
+            p.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
 }
 
 fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shared) -> Result<()> {
@@ -147,6 +196,10 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
     let mut active = None;
     let mut dims = (0, 0);
     let mut rate = 0;
+    let mut sensor_rotation = 90;
+    let mut output_dims = (0, 0);
+    let mut rotation = 0;
+    let mut rotated = Vec::new();
     let mut packet = Vec::new();
     let mut frames = 0;
     let mut mark = Instant::now();
@@ -155,22 +208,54 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
         let mut header = [0; 4];
         tls.read_exact(&mut header)?;
         let length = i32::from_be_bytes(header);
+        if (-102..=-100).contains(&length) {
+            let mut data = [0; 4];
+            tls.read_exact(&mut data)?;
+            let value = i32::from_be_bytes(data);
+            let mut s = state.lock().unwrap();
+            match length {
+                -100 => {
+                    ensure!((0..(1<<18)).contains(&value), "Ошибка списка режимов");
+                    s.info.available = value as u32;
+                }
+                -101 => {
+                    ensure!([0,90,180,270].contains(&value), "Ошибка ориентации");
+                    sensor_rotation = value;
+                }
+                -102 => {
+                    s.info.notice = if value >= 0 && value < 36 {
+                        format!("Режим {} FPS недоступен. Использован доступный режим.", [15,30,60][value as usize / 2 % 3])
+                    } else { String::new() };
+                }
+                _ => unreachable!(),
+            }
+            continue;
+        }
         if length < 0 {
-            ensure!(length >= -18, "Ошибка режима");
+            ensure!(length >= -36, "Ошибка режима");
             let mode = -1 - length;
             let (w, h) = sizes(mode)?;
             let requested_rate = [15, 30, 60][mode as usize / 2 % 3];
-            if dims != (w, h) || rate != requested_rate {
+            // A portrait stream rotates the landscape sensor image before DirectShow.
+            rotation = if mode >= 18 { if sensor_rotation == 270 { 270 } else { 90 } } else { 0 };
+            let (ow, oh) = if rotation == 90 || rotation == 270 { (h,w) } else { (w,h) };
+            rotated.resize(if rotation == 0 { 0 } else { w*h*3/2 }, 0);
+            if output_dims != (ow, oh) || rate != requested_rate {
                 rate = requested_rate;
                 drop(active.take());
-                let handle = unsafe { scCreateCamera(w as i32, h as i32, rate as f32) };
+                let handle = unsafe { scCreateCamera(ow as i32, oh as i32, rate as f32) };
                 ensure!(!handle.is_null(), "Виртуальная камера занята");
-                active = Some((Camera(handle, vec![0; w*h*3]), Decoder::new(w, h, rate)?));
-                dims = (w, h);
+                active = Some((Camera(handle, vec![0; ow*oh*3]), Decoder::new(w, h, rate)?));
+                output_dims = (ow, oh);
             } else if let Some((_, decoder)) = &mut active {
                 *decoder = Decoder::new(w, h, rate)?;
             }
+            dims = (w,h);
             let mut s = state.lock().unwrap();
+            s.info.applying = false;
+            if s.info.available == 0 {
+                s.info.available = (1 << 18) - 1;
+            }
             waiting = true;
             confirmed = false;
             failures = 0;
@@ -239,7 +324,14 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
         if !consumer && !draw {
             continue;
         }
-        let (y, chroma) = decoder.1.split_at(w*h);
+        let planes = if rotation == 0 {
+            &decoder.1
+        } else {
+            rotate_i420(&decoder.1, &mut rotated, w, h, rotation);
+            &rotated
+        };
+        let (w,h) = output_dims;
+        let (y, chroma) = planes.split_at(w*h);
         let (u,v) = chroma.split_at(w*h/4);
         let planar = YuvPlanarImage {
             y_plane: y, y_stride: w as u32,
@@ -254,14 +346,7 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
         let mut s = state.lock().unwrap();
         if draw && s.preview {
             last = Instant::now();
-            let step = w / 320;
-            let p = &mut s.pixels;
-            p.reserve(320 * (h / step) * 4);
-            for row in cam.1.chunks_exact(w * 3).step_by(step) {
-                for bgr in row.chunks_exact(3).step_by(step) {
-                    p.extend_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
-                }
-            }
+            preview_frame(&mut s.pixels, &cam.1, w, h);
         }
     }
 }
@@ -351,11 +436,23 @@ mod tests {
     }
 
     #[test]
+    fn portrait_pixels_and_modes() {
+        let src = [1,2,3,4,5,6];
+        let mut dst = [0; 6];
+        rotate_plane(&src, &mut dst, 3, 2, 90);
+        assert_eq!(dst, [4,1,5,2,6,3]);
+        rotate_plane(&src, &mut dst, 3, 2, 270);
+        assert_eq!(dst, [3,6,2,5,1,4]);
+        assert!(mode_supported(1<<8, 26));
+        assert!(!mode_supported(1<<8, 28));
+    }
+
+    #[test]
     fn modes_match_android() {
-        for mode in 0..18 {
-            assert_eq!(sizes(mode).unwrap(), [(640,480),(1280,720),(1920,1080)][mode as usize / 6]);
+        for mode in 0..36 {
+            assert_eq!(sizes(mode).unwrap(), [(640,480),(1280,720),(1920,1080)][mode as usize % 18 / 6]);
         }
-        assert!(sizes(18).is_err() && sizes(-1).is_err());
+        assert!(sizes(36).is_err() && sizes(-1).is_err());
     }
 
     #[test]
@@ -384,7 +481,9 @@ mod tests {
         let mut ok = [0];
         tls.read_exact(&mut ok)?;
         assert_eq!(ok, [1]);
-        tls.write_all(&(-3_i32).to_be_bytes())?;
+        for value in [-100_i32, 1<<2 | 1<<8, -101, 90, -102, -1, -21] {
+            tls.write_all(&value.to_be_bytes())?;
+        }
         let frame = include_bytes!("red.h264");
         for _ in 0..4 {
             thread::sleep(Duration::from_millis(100));
@@ -404,9 +503,12 @@ mod tests {
         drop(tls);
         assert!(task.join().unwrap().is_err());
         let s = state.lock().unwrap();
-        assert_eq!(s.info.mode, Some(2));
-        assert_eq!(s.pixels.len(), 320*240*4);
-        assert!(s.pixels[0] > 210 && s.pixels[2] < 40);
+        assert_eq!(s.info.mode, Some(20));
+        assert_eq!(s.info.available, 1<<2 | 1<<8);
+        assert_eq!(u32::from_le_bytes(s.pixels[..4].try_into().unwrap()), 480);
+        assert_eq!(u32::from_le_bytes(s.pixels[4..8].try_into().unwrap()), 640);
+        assert_eq!(s.pixels.len(), 8+640*480*4);
+        assert!(s.pixels[8] > 210 && s.pixels[10] < 40);
         Ok(())
     }
 }

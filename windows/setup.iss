@@ -1,7 +1,7 @@
 [Setup]
 AppId=dev.ludwici.streamhelper
 AppName=StreamHelper
-AppVersion=0.2.0
+AppVersion=0.3.0
 DefaultDirName={autopf}\StreamHelper
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
