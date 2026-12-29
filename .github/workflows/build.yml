@@ -1,0 +1,29 @@
+name: StreamHelper
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tshino/softcam
+          ref: v1.8.1
+          path: softcam
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build DirectShow filter
+        working-directory: softcam
+        run: |
+          git rev-parse HEAD
+          git grep -inE 'scCreateCamera|DirectShow Softcam|DEFINE_GUID|CLSID_Softcam|DllRegisterServer' -- src ':!src/baseclasses'
+          msbuild softcam.sln /m /p:Configuration=Release /p:Platform=x64 /v:minimal
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet publish windows -c Release -r win-x64 --self-contained -o dist
