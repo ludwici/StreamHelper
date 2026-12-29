@@ -1,7 +1,8 @@
 #![windows_subsystem = "windows"]
 
 use anyhow::{ensure, Result};
-use qrcode::{QrCode, Color};
+mod pairing;
+use pairing::pairing;
 use rand::Rng;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -42,15 +43,6 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { decoder_close(self.0); }
     }
-}
-
-fn pairing(ips: &[String], hash: &str, secret: &str) -> Result<String> {
-    if ips.is_empty() {
-        return Ok(String::new());
-    }
-    let payload = format!("SH2:{}:{hash}:{secret}", ips.join(","));
-    let qr = QrCode::new(payload.as_bytes())?;
-    Ok(qr.to_colors().into_iter().map(|color| if color == Color::Dark { '1' } else { '0' }).collect())
 }
 
 struct Camera(*mut c_void, Vec<u8>);
@@ -337,6 +329,25 @@ mod tests {
         let side = (qr.len() as f64).sqrt() as usize;
         assert_eq!(side * side, qr.len());
         assert!(qr.starts_with("1111111"));
+    }
+
+    #[test]
+    fn decode_hd() -> Result<()> {
+        for (w, h, data) in [
+            (1280, 720, include_bytes!("1280x720.h264").as_slice()),
+            (1920, 1080, include_bytes!("1920x1080.h264").as_slice()),
+        ] {
+            let mut decoder = Decoder::new(w, h, 30)?;
+            for _ in 0..6 {
+                let hr = decoder.decode(data);
+                assert!(hr >= 0, "{w}x{h} MF error 0x{hr:08X}");
+                if hr == 0 {
+                    break;
+                }
+            }
+            assert!(decoder.1[0] > 40 && decoder.1[w*h*5/4] > 190, "missing red frame at {w}x{h}");
+        }
+        Ok(())
     }
 
     #[test]

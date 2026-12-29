@@ -30,7 +30,9 @@ $stream.Close()
 cargo build --release
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $env:PATH = "$PSScriptRoot/../softcam/dist/bin/x64;$env:PATH"
-[IO.File]::WriteAllBytes("$PSScriptRoot/src/red.h264", [Convert]::FromBase64String((Get-Content -Raw red.h264.b64)))
+foreach ($fixture in @("red", "1280x720", "1920x1080")) {
+    [IO.File]::WriteAllBytes("$PSScriptRoot/src/$fixture.h264", [Convert]::FromBase64String((Get-Content -Raw "$fixture.h264.b64")))
+}
 cargo test --release
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $packages = (cargo metadata --format-version 1 | ConvertFrom-Json).packages

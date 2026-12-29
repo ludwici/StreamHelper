@@ -48,6 +48,9 @@ jobs:
           if [ -n "$KEYSTORE" ]; then
             printf '%s' "$KEYSTORE" | base64 -d > streamhelper.jks
           fi
+          STREAMHELPER_QR_FIXTURE=$(cargo run --quiet --manifest-path qr-check/Cargo.toml)
+          export STREAMHELPER_QR_FIXTURE
+          test -n "$STREAMHELPER_QR_FIXTURE"
           gradle testReleaseUnitTest assembleRelease
           cp build/outputs/apk/release/*.apk StreamHelper.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify StreamHelper.apk
