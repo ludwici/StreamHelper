@@ -5,6 +5,16 @@ import org.junit.Test;
 
 public class CameraModesTest {
     @Test
+    public void validatesSavedVideoMode() {
+        for (int mode = 0; mode < 36; mode++) {
+            assertEquals(mode, VideoPreferences.validMode(mode));
+        }
+        assertEquals(VideoPreferences.DEFAULT_MODE, VideoPreferences.validMode(-1));
+        assertEquals(VideoPreferences.DEFAULT_MODE, VideoPreferences.validMode(36));
+        assertEquals(VideoPreferences.DEFAULT_MODE, VideoPreferences.validMode(Integer.MAX_VALUE));
+    }
+
+    @Test
     public void preservesOrientationAndSelectsSupportedMode() {
         int mask = (1 << 9) | (1 << 15);
         assertEquals(27, CameraModes.nearest(mask, 29));

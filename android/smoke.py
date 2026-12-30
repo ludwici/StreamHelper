@@ -1,4 +1,4 @@
-"""Exercise the installed APK's first-run permission and QR camera screen."""
+"""Exercise persistent video settings and the installed APK's QR camera screen."""
 import pathlib
 import re
 import subprocess
@@ -37,6 +37,18 @@ try:
     adb("install", str(apk))
     adb("logcat", "-c")
     adb("shell", "am", "start", "-W", "-n", package+"/.MainActivity")
+    for current, target in [("1280 × 720", "1920 × 1080"), ("30 FPS", "15 FPS"), ("Горизонтальная", "Вертикальная")]:
+        tap(wait_node(lambda a: a.get("text") == current))
+        tap(wait_node(lambda a: a.get("text") == target))
+        wait_node(lambda a: a.get("text") == target)
+    tap(wait_node(lambda a: a.get("text") == "Фронтальная камера"))
+    wait_node(lambda a: a.get("text") == "Фронтальная камера" and a.get("checked") == "true")
+    adb("shell", "am", "force-stop", package)
+    adb("shell", "am", "start", "-W", "-n", package+"/.MainActivity")
+    for text in ["1920 × 1080", "15 FPS", "Вертикальная"]:
+        wait_node(lambda a: a.get("text") == text)
+    wait_node(lambda a: a.get("text") == "Фронтальная камера" and a.get("checked") == "true")
+    print("All four video parameters survived process restart")
     tap(wait_node(lambda a: a.get("text") == "Сканировать QR-код"))
     tap(wait_node(lambda a: a.get("resource-id", "").endswith("permission_allow_foreground_only_button")))
     wait_node(lambda a: a.get("content-desc") == "Камера QR-сканера активна")

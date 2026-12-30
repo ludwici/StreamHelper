@@ -1,6 +1,6 @@
 {
   "productName": "StreamHelper",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "identifier": "dev.ludwici.streamhelper",
   "build": {
     "frontendDist": "ui"

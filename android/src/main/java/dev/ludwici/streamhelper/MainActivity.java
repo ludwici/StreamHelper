@@ -36,7 +36,11 @@ public class MainActivity extends Activity {
             forget.setVisibility(!live && saved ? View.VISIBLE : View.GONE);
             if (live && (revision != StreamService.revision || !wasLive) && !StreamService.applying) {
                 revision = StreamService.revision;
+                ui.removeCallbacks(applySelection);
                 select(StreamService.mode);
+            } else if (!live && wasLive) {
+                ui.removeCallbacks(applySelection);
+                select(VideoPreferences.load(MainActivity.this));
             }
             wasLive = live;
             boolean enabled = !live || !StreamService.applying;
@@ -157,7 +161,7 @@ public class MainActivity extends Activity {
             }
         });
         modeHint = label("", 14, 0xffa2b7ca);
-        select(StreamService.mode);
+        select(StreamService.running ? StreamService.mode : VideoPreferences.load(this));
         AdapterView.OnItemSelectedListener listener = new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 ui.removeCallbacks(applySelection);
@@ -181,7 +185,8 @@ public class MainActivity extends Activity {
     }
 
     private final Runnable applySelection = () -> {
-        if (quality == null || orientation == null || fps == null || selfie == null || mode() == shown) {
+        if (quality == null || orientation == null || fps == null || selfie == null
+                || (StreamService.running && StreamService.applying) || mode() == shown) {
             return;
         }
         int desired = CameraModes.nearest(StreamService.available, mode());
@@ -189,8 +194,10 @@ public class MainActivity extends Activity {
             return;
         }
         select(desired);
-        if (StreamService.running && !StreamService.applying) {
+        if (StreamService.running) {
             startService(new Intent(this, StreamService.class).setAction("apply").putExtra("mode", desired));
+        } else {
+            VideoPreferences.save(this, desired);
         }
     };
 
@@ -277,8 +284,11 @@ public class MainActivity extends Activity {
         }
         String value = scanned;
         scanned = null;
+        applySelection.run();
+        int desired = mode();
+        VideoPreferences.save(this, desired);
         try {
-            startForegroundService(new Intent(this, StreamService.class).putExtra("pair", value).putExtra("mode", mode()));
+            startForegroundService(new Intent(this, StreamService.class).putExtra("pair", value).putExtra("mode", desired));
         } catch (RuntimeException e) {
             android.util.Log.e("StreamHelper", "Cannot start stream", e);
             Toast.makeText(this, "Не удалось запустить трансляцию: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -324,6 +334,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         ui.removeCallbacks(refresh);
+        ui.removeCallbacks(applySelection);
+        applySelection.run();
         ui.removeCallbacks(applySelection);
         super.onPause();
     }

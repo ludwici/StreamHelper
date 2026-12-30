@@ -49,10 +49,18 @@ el('show').onchange = e => {
     preview(++epoch)
   } else hide()
 }
-el('scale').oninput = () => {
-  el('screen').style.setProperty('--scale',el('scale').value/100)
-  el('scale-value').textContent = el('scale').value + '%'
+function updateScale() {
+  const value = el('scale').value
+  el('screen').style.setProperty('--scale',value/100)
+  el('scale-value').textContent = value + '%'
+  try { localStorage.setItem('streamhelper.previewScale',value) } catch (_) {}
 }
+try {
+  const saved = localStorage.getItem('streamhelper.previewScale')
+  if (saved !== null && Number.isFinite(Number(saved))) el('scale').value = saved
+} catch (_) {}
+el('scale').oninput = updateScale
+updateScale()
 const valid = (mask, value) => (mask & (1 << (value % 18))) !== 0
 function nearest(mask,target) {
   let best = -1, score = Infinity

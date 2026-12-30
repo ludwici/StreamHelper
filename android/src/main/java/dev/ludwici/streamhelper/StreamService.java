@@ -18,7 +18,7 @@ import javax.net.ssl.*;
 
 public class StreamService extends Service {
     static volatile boolean running;
-    static volatile int mode = 8;
+    static volatile int mode = VideoPreferences.DEFAULT_MODE;
     static volatile int available = CameraModes.ALL;
     static volatile int revision;
     static volatile boolean applying;
@@ -67,7 +67,7 @@ public class StreamService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        int desired = intent.getIntExtra("mode", 8);
+        int desired = VideoPreferences.validMode(intent.getIntExtra("mode", VideoPreferences.load(this)));
         if ("apply".equals(intent.getAction()) || running) {
             if (running) {
                 change(desired);
@@ -403,6 +403,10 @@ public class StreamService extends Service {
     }
 
     private void publish(int value) {
+        if (closed) {
+            return;
+        }
+        VideoPreferences.save(this, value);
         mode = value;
         revision++;
         applying = false;
