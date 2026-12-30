@@ -549,9 +549,9 @@ mod tests {
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
         let mut roots = RootCertStore::empty();
         roots.add(cert.cert.der().clone())?;
-        let server = ServerConfig::builder().with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key.into())?;
-        let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let server = Arc::new(ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())?);
+        let client = Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         let state = Shared::default();
@@ -560,13 +560,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("streamhelper-loopback-{}", random_token()));
         let trust = Arc::new(Mutex::new(Trust::open(&dir)?));
         let worker_trust = trust.clone();
+        let worker_server = server.clone();
         let task = thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            receive(tcp, Arc::new(server), "13579001234567890123456789012345", &shared, &worker_trust)
+            receive(tcp, worker_server, "13579001234567890123456789012345", &shared, &worker_trust)
         });
         let tcp = TcpStream::connect(address)?;
         tcp.set_read_timeout(Some(Duration::from_secs(6)))?;
-        let mut tls = StreamOwned::new(ClientConnection::new(Arc::new(client), "streamhelper.local".try_into()?)?, tcp);
+        let mut tls = StreamOwned::new(ClientConnection::new(client.clone(), "streamhelper.local".try_into()?)?, tcp);
         tls.write_all(b"P13579001234567890123456789012345")?;
         let mut ok = [0];
         tls.read_exact(&mut ok)?;
@@ -595,7 +596,6 @@ mod tests {
         assert_eq!(i32::from_be_bytes(command), 8);
         drop(tls);
         assert!(task.join().unwrap().is_err());
-        std::fs::remove_dir_all(dir)?;
         let s = state.lock().unwrap();
         assert_eq!(s.info.mode, Some(20));
         assert_eq!(s.info.available, 1<<2 | 1<<8);
@@ -605,6 +605,33 @@ mod tests {
         assert_eq!((info.width, info.height), (480, 640));
         assert!(s.pixels.len() < 640*480);
         assert!(rgb[0] > 210 && rgb[2] < 40);
+        drop(s);
+
+        // Start another connection with a different QR PIN and the persisted phone token.
+        let restored = Arc::new(Mutex::new(Trust::open(&dir)?));
+        for (credential, expected) in [(token,1u8), ([b'0';32],0u8)] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST,0))?;
+            let address = listener.local_addr()?;
+            let shared = state.clone();
+            let worker_trust = restored.clone();
+            let worker_server = server.clone();
+            let task = thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                receive(tcp, worker_server, "99999999999999999999999999999999", &shared, &worker_trust)
+            });
+            let tcp = TcpStream::connect(address)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(6)))?;
+            let mut tls = StreamOwned::new(ClientConnection::new(client.clone(), "streamhelper.local".try_into()?)?, tcp);
+            tls.write_all(b"R")?;
+            tls.write_all(&credential)?;
+            tls.flush()?;
+            let mut ack = [0];
+            tls.read_exact(&mut ack)?;
+            assert_eq!(ack,[expected]);
+            drop(tls);
+            assert!(task.join().unwrap().is_err());
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
