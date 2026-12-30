@@ -133,11 +133,17 @@ async function poll() {
   }
   fieldset.disabled = mode===null || s.applying || pending
   el('notice').textContent = s.notice
+  el('forget-phone').hidden = !s.remembered || s.mode !== null
   if (mode!==null) {
     const [w,h]=[[640,480],[1280,720],[1920,1080]][Math.floor(mode%18/6)]
     el('stats').textContent = (mode>=18?h+' × '+w:w+' × '+h)+' · '+s.fps+' FPS'
   }
   setTimeout(poll,300)
+}
+el('forget-phone').onclick = async () => {
+  if (confirm('Удалить доверенное подключение? При следующем подключении потребуется QR-код.')) {
+    try { await invoke('forget_phone') } catch (e) { alert(String(e)) }
+  }
 }
 poll()
 const imageFields = ['brightness','contrast','saturation','gamma','temperature','tint']

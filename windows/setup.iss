@@ -1,7 +1,7 @@
 [Setup]
 AppId=dev.ludwici.streamhelper
 AppName=StreamHelper
-AppVersion=0.4.2
+AppVersion=0.5.0
 DefaultDirName={autopf}\StreamHelper
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -21,11 +21,14 @@ Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: recursesubdirs
 Name: "{autoprograms}\StreamHelper"; Filename: "{app}\streamhelper.exe"
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""StreamHelper discovery"" program=""{app}\streamhelper.exe"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""StreamHelper discovery"" dir=in action=allow program=""{app}\streamhelper.exe"" protocol=UDP localport=48722 remoteip=LocalSubnet profile=private"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""StreamHelper LAN"" program=""{app}\streamhelper.exe"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""StreamHelper LAN"" dir=in action=allow program=""{app}\streamhelper.exe"" protocol=TCP localport=48721 remoteip=LocalSubnet profile=private"; Flags: runhidden
 Filename: "{app}\streamhelper.exe"; Description: "StreamHelper"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""StreamHelper discovery"" program=""{app}\streamhelper.exe"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""StreamHelper LAN"" program=""{app}\streamhelper.exe"""; Flags: runhidden
 
 [Code]

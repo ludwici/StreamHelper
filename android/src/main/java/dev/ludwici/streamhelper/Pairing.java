@@ -6,15 +6,17 @@ final class Pairing {
     final String[] hosts;
     final String fingerprint;
     final String secret;
+    final boolean remembered;
 
     Pairing(String value) {
         if (value == null || value.length() > 512) {
             throw new IllegalArgumentException();
         }
         String[] fields = value.split(":", -1);
-        if (fields.length != 4 || !"SH3".equals(fields[0]) || !fields[2].matches("[0-9A-F]{64}") || !fields[3].matches("[0-9A-F]{32}")) {
+        if (fields.length != 4 || !("SH4".equals(fields[0]) || "SHR".equals(fields[0])) || !fields[2].matches("[0-9A-F]{64}") || !fields[3].matches("[0-9A-F]{32}")) {
             throw new IllegalArgumentException();
         }
+        remembered = "SHR".equals(fields[0]);
         hosts = fields[1].split(",", -1);
         if (hosts.length > 16) {
             throw new IllegalArgumentException();
@@ -31,5 +33,10 @@ final class Pairing {
         }
         fingerprint = fields[2];
         secret = fields[3];
+    }
+
+    String remember(String host, String token) {
+        // Only the address actually authenticated by TLS is used as the last known address.
+        return "SHR:" + host + ":" + fingerprint + ":" + token;
     }
 }

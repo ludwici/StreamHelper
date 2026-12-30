@@ -16,7 +16,8 @@ public class MainActivity extends Activity {
     private String scanned;
     private boolean scanPending;
     private TextView status;
-    private Button connect;
+    private Button connect, scanAgain, forget;
+    private boolean forceScan;
     private Spinner quality, fps, orientation;
     private TextView modeHint;
     private int revision = -1;
@@ -29,7 +30,10 @@ public class MainActivity extends Activity {
         public void run() {
             boolean live = StreamService.running;
             status.setText(StreamService.status);
-            connect.setText(live ? "Остановить" : "Сканировать QR-код");
+            boolean saved = savedPair() != null;
+            connect.setText(live ? "Остановить" : !saved ? "Сканировать QR-код" : "Подключиться к ПК");
+            scanAgain.setVisibility(!live && saved ? View.VISIBLE : View.GONE);
+            forget.setVisibility(!live && saved ? View.VISIBLE : View.GONE);
             if (live && (revision != StreamService.revision || !wasLive) && !StreamService.applying) {
                 revision = StreamService.revision;
                 select(StreamService.mode);
@@ -115,12 +119,20 @@ public class MainActivity extends Activity {
         connect = button("Сканировать QR-код", v -> {
             if (StreamService.running) {
                 stopService(new Intent(this, StreamService.class));
-            } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
             } else {
-                scan();
+                connectOrScan(false);
             }
         });
+        scanAgain = button("Сканировать QR-код", v -> connectOrScan(true));
+        forget = button("Забыть ПК", v -> {
+            new android.app.AlertDialog.Builder(this).setMessage("Удалить сохранённое подключение?")
+                    .setPositiveButton("Забыть", (dialog, which) -> {
+                        getSharedPreferences(StreamService.TRUST_PREFS, MODE_PRIVATE).edit().remove(StreamService.TRUST_KEY).apply();
+                        StreamService.status = "Камера выключена";
+                    }).setNegativeButton("Отмена", null).show();
+        });
+        scanAgain.setVisibility(View.GONE);
+        forget.setVisibility(View.GONE);
         connect.setBackgroundColor(MINT);
         connect.setTextColor(0xff101822);
         label("Видео", 14, 0xffa2b7ca);
@@ -182,6 +194,31 @@ public class MainActivity extends Activity {
         }
     };
 
+    private String savedPair() {
+        String value = getSharedPreferences(StreamService.TRUST_PREFS, MODE_PRIVATE)
+                .getString(StreamService.TRUST_KEY, null);
+        try {
+            return new Pairing(value).remembered ? value : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private void connectOrScan(boolean scanNew) {
+        forceScan = scanNew;
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+            return;
+        }
+        String saved = scanNew ? null : savedPair();
+        if (saved != null) {
+            scanned = saved;
+            startPendingStream();
+        } else {
+            scan();
+        }
+    }
+
     private void scan() {
         try {
             startActivityForResult(new Intent(this, QrScannerActivity.class), SCAN_REQUEST);
@@ -199,7 +236,7 @@ public class MainActivity extends Activity {
         }
         try {
             String value = data.getStringExtra(QrScannerActivity.RESULT);
-            new Pairing(value);
+            if (new Pairing(value).remembered) { throw new IllegalArgumentException(); }
             scanned = value;
         } catch (IllegalArgumentException e) {
             Toast.makeText(this, "Нужен QR-код из StreamHelper на ПК", Toast.LENGTH_LONG).show();
@@ -224,7 +261,7 @@ public class MainActivity extends Activity {
     private void openPendingScanner() {
         if (scanPending && hasWindowFocus() && !isFinishing()) {
             scanPending = false;
-            scan();
+            connectOrScan(forceScan);
         }
     }
 

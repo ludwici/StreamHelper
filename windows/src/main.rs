@@ -2,15 +2,15 @@
 
 use anyhow::{ensure, Result};
 mod pairing;
+mod trust;
+use trust::{Trust, SharedTrust, random_token};
 mod image;
 use image::{ImageCorrection, ImageSettings};
 use pairing::pairing;
-use rand::Rng;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
-    ffi::c_void, io::{Read, Write}, net::{Ipv4Addr, TcpListener, TcpStream},
+    ffi::c_void, io::{Read, Write}, net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     sync::{Arc, Mutex}, thread, time::{Duration, Instant},
 };
 use yuv::{yuv420_to_bgr, YuvPlanarImage, YuvRange, YuvStandardMatrix};
@@ -58,6 +58,7 @@ struct Info {
     available: u32,
     applying: bool,
     notice: String,
+    remembered: bool,
 }
 #[derive(Default)]
 struct Session {
@@ -71,8 +72,17 @@ struct Session {
 type Shared = Arc<Mutex<Session>>;
 
 #[tauri::command]
-fn status(state: tauri::State<Shared>) -> Info {
-    state.lock().unwrap().info.clone()
+fn status(state: tauri::State<Shared>, trust: tauri::State<SharedTrust>) -> Info {
+    let mut info = state.lock().unwrap().info.clone();
+    info.remembered = trust.lock().unwrap().remembered();
+    info
+}
+#[tauri::command]
+fn forget_phone(state: tauri::State<Shared>, trust: tauri::State<SharedTrust>) -> Result<(), String> {
+    if state.lock().unwrap().info.mode.is_some() {
+        return Err("Сначала отключи телефон".into());
+    }
+    trust.lock().unwrap().forget().map_err(|e| e.to_string())
 }
 #[tauri::command]
 fn apply(state: tauri::State<Shared>, mode: i32) {
@@ -179,19 +189,29 @@ fn preview_frame(p: &mut Vec<u8>, planes: &[u8], w: usize, h: usize,
     Ok(())
 }
 
-fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shared) -> Result<()> {
+fn receive(stream: TcpStream, config: Arc<ServerConfig>, pin: &str, state: &Shared, trust: &SharedTrust) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(6)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut tls = StreamOwned::new(ServerConnection::new(config)?, stream);
-    let mut auth = [0u8; 32];
+    let mut auth = [0u8; 33];
     tls.read_exact(&mut auth)?;
-    if auth != pin.as_bytes() {
-        tls.write_all(&[0])?;
-        tls.flush()?;
-        anyhow::bail!("Код устарел. Отсканируй новый QR-код");
-    }
+    let token = {
+        let mut trust = trust.lock().unwrap();
+        match auth[0] {
+            b'P' if &auth[1..] == pin.as_bytes() => Some(trust.pair()?),
+            b'R' if trust.authenticate(&auth[1..]) => None,
+            _ => {
+                tls.write_all(&[0])?;
+                tls.flush()?;
+                anyhow::bail!("Телефон не доверен. Отсканируй QR-код");
+            }
+        }
+    };
     tls.write_all(&[1])?;
+    if let Some(token) = token {
+        tls.write_all(token.as_bytes())?;
+    }
     tls.flush()?;
     {
         let mut s = state.lock().unwrap();
@@ -367,16 +387,33 @@ fn video(tls: &mut StreamOwned<ServerConnection, TcpStream>, state: &Shared) -> 
     }
 }
 
-fn serve(state: &Shared) -> Result<()> {
-    let cert = rcgen::generate_simple_self_signed(vec!["streamhelper.local".into()])?;
-    let hash = format!("{:X}", Sha256::digest(cert.cert.der().as_ref()));
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let config = Arc::new(ServerConfig::builder().with_no_client_auth()
-        .with_single_cert(vec![cert.cert.der().clone()], key.into())?);
+fn discover(hash: String) {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 48722)) else { return };
+    let request = format!("SH4?{hash}");
+    let reply = format!("SH4!{hash}");
+    let mut bytes = [0; 128];
+    while let Ok((n, remote)) = socket.recv_from(&mut bytes) {
+        if &bytes[..n] != request.as_bytes() { continue; }
+        let std::net::IpAddr::V4(ip) = remote.ip() else { continue };
+        if !ip.is_private() { continue; }
+        let Ok(interfaces) = if_addrs::get_if_addrs() else { continue };
+        if interfaces.iter().any(|i| match &i.addr {
+            if_addrs::IfAddr::V4(a) => a.ip.is_private() &&
+                (u32::from(a.ip)^u32::from(ip)) & u32::from(a.netmask) == 0,
+            _ => false,
+        }) {
+            let _ = socket.send_to(reply.as_bytes(), remote);
+        }
+    }
+}
+
+fn serve(state: &Shared, trust: &SharedTrust, config: Arc<ServerConfig>, hash: String) -> Result<()> {
+    let discovery_hash = hash.clone();
+    thread::spawn(move || discover(discovery_hash));
     let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 48721))?;
     let mut message = "Ожидаю телефон".to_string();
     loop {
-        let pin = format!("{:032X}", rand::thread_rng().gen::<u128>());
+        let pin = random_token();
         let interfaces = if_addrs::get_if_addrs()?;
         {
             let mut s = state.lock().unwrap();
@@ -393,6 +430,7 @@ fn serve(state: &Shared) -> Result<()> {
         }
         let (stream, remote) = socket.accept()?;
         let local = stream.local_addr()?.ip();
+        let interfaces = if_addrs::get_if_addrs()?;
         let lan = interfaces.iter().any(|i| match (&i.addr, remote.ip()) {
             (if_addrs::IfAddr::V4(a), std::net::IpAddr::V4(b)) =>
                 i.ip() == local && b.is_private() && (u32::from(a.ip) ^ u32::from(b)) & u32::from(a.netmask) == 0,
@@ -400,7 +438,7 @@ fn serve(state: &Shared) -> Result<()> {
         });
         message = "Ожидаю телефон".into();
         if lan {
-            if let Err(error) = receive(stream, config.clone(), &pin, state) {
+            if let Err(error) = receive(stream, config.clone(), &pin, state, trust) {
                 message = format!("Соединение закрыто · {error}");
             }
         }
@@ -411,14 +449,22 @@ fn main() {
     unsafe { frame_start(); }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let state = Shared::default();
-    let worker = state.clone();
-    thread::spawn(move || {
-        if let Err(e) = serve(&worker) {
-            worker.lock().unwrap().info.message = e.to_string();
-        }
-    });
     tauri::Builder::default().manage(state)
-        .invoke_handler(tauri::generate_handler![status, apply, set_image, set_compatibility, disconnect, preview])
+        .setup(|app| {
+            use tauri::Manager;
+            let dir = app.path().app_local_data_dir()?;
+            let (config, hash) = trust::identity(&dir)?;
+            let trust = Arc::new(Mutex::new(Trust::open(&dir)?));
+            app.manage(trust.clone());
+            let worker = app.state::<Shared>().inner().clone();
+            thread::spawn(move || {
+                if let Err(e) = serve(&worker, &trust, config, hash) {
+                    worker.lock().unwrap().info.message = e.to_string();
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![status, apply, set_image, set_compatibility, disconnect, preview, forget_phone])
         .run(tauri::generate_context!()).expect("StreamHelper");
 }
 
@@ -511,17 +557,23 @@ mod tests {
         let state = Shared::default();
         state.lock().unwrap().preview = true;
         let shared = state.clone();
+        let dir = std::env::temp_dir().join(format!("streamhelper-loopback-{}", random_token()));
+        let trust = Arc::new(Mutex::new(Trust::open(&dir)?));
+        let worker_trust = trust.clone();
         let task = thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            receive(tcp, Arc::new(server), "13579001234567890123456789012345", &shared)
+            receive(tcp, Arc::new(server), "13579001234567890123456789012345", &shared, &worker_trust)
         });
         let tcp = TcpStream::connect(address)?;
         tcp.set_read_timeout(Some(Duration::from_secs(6)))?;
         let mut tls = StreamOwned::new(ClientConnection::new(Arc::new(client), "streamhelper.local".try_into()?)?, tcp);
-        tls.write_all(b"13579001234567890123456789012345")?;
+        tls.write_all(b"P13579001234567890123456789012345")?;
         let mut ok = [0];
         tls.read_exact(&mut ok)?;
         assert_eq!(ok, [1]);
+        let mut token = [0u8;32];
+        tls.read_exact(&mut token)?;
+        assert!(trust.lock().unwrap().authenticate(&token));
         for value in [-100_i32, 1<<2 | 1<<8, -101, 90, -102, -1, -21] {
             tls.write_all(&value.to_be_bytes())?;
         }
@@ -543,6 +595,7 @@ mod tests {
         assert_eq!(i32::from_be_bytes(command), 8);
         drop(tls);
         assert!(task.join().unwrap().is_err());
+        std::fs::remove_dir_all(dir)?;
         let s = state.lock().unwrap();
         assert_eq!(s.info.mode, Some(20));
         assert_eq!(s.info.available, 1<<2 | 1<<8);

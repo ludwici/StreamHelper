@@ -225,7 +225,9 @@ public final class QrScannerActivity extends Activity {
                     Result decoded = decoder.decodeWithState(new BinaryBitmap(new HybridBinarizer(
                             new PlanarYUVLuminanceSource(luminance, w, h, 0, 0, w, h, false))));
                     String value = decoded.getText();
-                    new Pairing(value);
+                    if (new Pairing(value).remembered) {
+                        throw new IllegalArgumentException();
+                    }
                     stop(value);
                     return;
                 } catch (NotFoundException ignored) {

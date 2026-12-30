@@ -11,6 +11,8 @@ import java.net.*;
 import java.security.MessageDigest;
 import java.security.cert.*;
 import java.util.Locale;
+import java.util.LinkedHashSet;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.*;
 import javax.net.ssl.*;
 
@@ -20,6 +22,8 @@ public class StreamService extends Service {
     static volatile int available = CameraModes.ALL;
     static volatile int revision;
     static volatile boolean applying;
+    static final String TRUST_PREFS = "trusted_pc";
+    static final String TRUST_KEY = "pair";
     private CameraModes modes;
     private int activeMode = -1;
     private int starting = -1;
@@ -88,7 +92,13 @@ public class StreamService extends Service {
         wifi = getApplicationContext().getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "StreamHelper:video");
         cpu.acquire();
         wifi.acquire();
-        new Thread(() -> connect(new Pairing(intent.getStringExtra("pair"))), "Receiver").start();
+        new Thread(() -> {
+            try {
+                connect(new Pairing(intent.getStringExtra("pair")));
+            } catch (Exception e) {
+                fail(e);
+            }
+        }, "Receiver").start();
         return START_NOT_STICKY;
     }
 
@@ -140,6 +150,59 @@ public class StreamService extends Service {
         return tls;
     }
 
+    private LinkedHashSet<String> addresses(Pairing pairing) {
+        LinkedHashSet<String> hosts = new LinkedHashSet<>();
+        if (pairing.remembered && !closed) {
+            status = "Поиск сохранённого ПК…";
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            byte[] request = ("SH4?" + pairing.fingerprint).getBytes(StandardCharsets.US_ASCII);
+            String expected = "SH4!" + pairing.fingerprint;
+            for (Network network : manager.getAllNetworks()) {
+                NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                LinkProperties props = manager.getLinkProperties(network);
+                if (caps == null || props == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    continue;
+                }
+                try (DatagramSocket discovery = new DatagramSocket(null)) {
+                    discovery.setBroadcast(true);
+                    discovery.bind(new InetSocketAddress(0));
+                    network.bindSocket(discovery);
+                    discovery.setSoTimeout(350);
+                    for (LinkAddress address : props.getLinkAddresses()) {
+                        byte[] ip = address.getAddress().getAddress();
+                        int prefix = address.getPrefixLength();
+                        if (ip.length != 4 || prefix < 1 || prefix > 30) {
+                            continue;
+                        }
+                        int value = java.nio.ByteBuffer.wrap(ip).getInt();
+                        int broadcast = value | (-1 >>> prefix);
+                        InetAddress target = InetAddress.getByAddress(java.nio.ByteBuffer.allocate(4).putInt(broadcast).array());
+                        discovery.send(new DatagramPacket(request, request.length, target, 48722));
+                    }
+                    long deadline = SystemClock.elapsedRealtime() + 900;
+                    while (!closed && SystemClock.elapsedRealtime() < deadline && hosts.size() < 4) {
+                        try {
+                            DatagramPacket reply = new DatagramPacket(new byte[128], 128);
+                            discovery.receive(reply);
+                            if (reply.getPort() == 48722 && expected.equals(new String(reply.getData(), 0, reply.getLength(), StandardCharsets.US_ASCII))) {
+                                localWifi(reply.getAddress());
+                                hosts.add(reply.getAddress().getHostAddress());
+                                break;
+                            }
+                        } catch (SocketTimeoutException e) {
+                            // Wait until the bounded discovery deadline.
+                        }
+                    }
+                } catch (IOException | RuntimeException e) {
+                    // The last authenticated address remains available even if broadcast is blocked.
+                }
+            }
+        }
+        java.util.Collections.addAll(hosts, pairing.hosts);
+        return hosts;
+    }
+
     private void connect(Pairing pairing) {
         try {
             modes = CameraModes.discover(this);
@@ -152,7 +215,7 @@ public class StreamService extends Service {
             return;
         }
         IOException last = null;
-        for (String host : pairing.hosts) {
+        for (String host : addresses(pairing)) {
             if (closed) {
                 return;
             }
@@ -171,11 +234,23 @@ public class StreamService extends Service {
                     try (SSLSocket tls = secure(raw, host, pairing.fingerprint)) {
                         DataInputStream in = new DataInputStream(tls.getInputStream());
                         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(tls.getOutputStream(), 16384));
+                        out.writeByte(pairing.remembered ? 'R' : 'P');
                         out.writeBytes(pairing.secret);
                         out.flush();
                         if (in.read() != 1) {
-                            throw new IOException("Код устарел. Отсканируй новый QR-код");
+                            throw new IOException("ПК не доверяет этому подключению. Отсканируй QR-код");
                         }
+                        String token = pairing.secret;
+                        if (!pairing.remembered) {
+                            byte[] bytes = new byte[32];
+                            in.readFully(bytes);
+                            token = new String(bytes, StandardCharsets.US_ASCII);
+                            if (!token.matches("[0-9A-F]{32}")) {
+                                throw new IOException("Ошибка ключа подключения");
+                            }
+                        }
+                        getSharedPreferences(TRUST_PREFS, MODE_PRIVATE).edit()
+                                .putString(TRUST_KEY, pairing.remember(host, token)).apply();
                         connected = true;
                         tls.setSoTimeout(0);
                         status = "ПК подключён · запуск камеры…";
@@ -219,7 +294,11 @@ public class StreamService extends Service {
                 }
             }
         }
-        fail(last == null ? new IOException("ПК недоступен") : last);
+        if (pairing.remembered && !closed) {
+            fail(new IOException("Не удалось подключиться к сохранённому ПК. Попробуй снова или отсканируй QR-код"));
+        } else {
+            fail(last == null ? new IOException("ПК недоступен") : last);
+        }
     }
 
     private volatile String description;

@@ -43,3 +43,5 @@ input{accent-color:#64e5c7}
 #reset-image{width:auto;margin:0;padding:7px 13px}
 .compatibility{display:block;margin-top:14px}
 @media(max-width:770px){.image-grid{grid-template-columns:1fr}}
+
+#forget-phone{width:auto;margin:0;color:#afc0d3}
