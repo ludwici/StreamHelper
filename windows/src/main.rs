@@ -407,28 +407,57 @@ fn discover(hash: String) {
     }
 }
 
+fn local_addresses() -> Result<Vec<String>> {
+    let mut ips: Vec<String> = if_addrs::get_if_addrs()?.iter().filter_map(|i| match i.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip.to_string()),
+        _ => None,
+    }).collect();
+    ips.sort();
+    ips.dedup();
+    ips.truncate(16);
+    Ok(ips)
+}
+
 fn serve(state: &Shared, trust: &SharedTrust, config: Arc<ServerConfig>, hash: String) -> Result<()> {
+    let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 48721))?;
+    socket.set_nonblocking(true)?;
     let discovery_hash = hash.clone();
     thread::spawn(move || discover(discovery_hash));
-    let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 48721))?;
     let mut message = "Ожидаю телефон".to_string();
     loop {
         let pin = random_token();
-        let interfaces = if_addrs::get_if_addrs()?;
+        let mut ips = local_addresses()?;
         {
             let mut s = state.lock().unwrap();
             let image = s.image;
             *s = Session::default();
             s.image = image;
-            s.info.ips = interfaces.iter().filter_map(|i| match i.ip() {
-                std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip.to_string()),
-                _ => None,
-            }).collect();
-            s.info.ips.truncate(16);
-            s.info.qr = pairing(&s.info.ips, &hash, &pin)?;
+            s.info.qr = pairing(&ips, &hash, &pin)?;
+            s.info.ips = ips.clone();
             s.info.message = message;
         }
-        let (stream, remote) = socket.accept()?;
+        let mut checked = Instant::now();
+        let (stream, remote) = loop {
+            match socket.accept() {
+                Ok(connection) => break connection,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if checked.elapsed() >= Duration::from_secs(2) {
+                        checked = Instant::now();
+                        if let Ok(current) = local_addresses() {
+                            if current != ips {
+                                let mut s = state.lock().unwrap();
+                                s.info.qr = pairing(&current, &hash, &pin)?;
+                                s.info.ips = current.clone();
+                                ips = current;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        stream.set_nonblocking(false)?;
         let local = stream.local_addr()?.ip();
         let interfaces = if_addrs::get_if_addrs()?;
         let lan = interfaces.iter().any(|i| match (&i.addr, remote.ip()) {
