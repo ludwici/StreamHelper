@@ -151,7 +151,61 @@ extern "C" void frame_start() {
     });
 }
 
+static bool check_yuy2() {
+    std::vector<uint8_t> scratch;
+    constexpr unsigned w = 18, h = 4, area = w*h;
+    uint8_t input[area*3/2];
+    for (unsigned i = 0; i < sizeof(input); ++i) input[i] = uint8_t(i+32);
+    uint8_t direct[area*2]{};
+    make_yuy2(direct, w, h, {w,h}, input, scratch);
+    if (!scratch.empty()) return false;
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; x += 2) {
+            unsigned n = y*w+x, c = y/2*w/2+x/2;
+            if (direct[2*n] != input[n] || direct[2*n+1] != input[area+c] ||
+                direct[2*n+2] != input[n+1] || direct[2*n+3] != input[area+area/4+c]) return false;
+        }
+    }
+    constexpr unsigned sw = 20, sh = 20, sa = sw*sh;
+    uint8_t scaled[sa*2]{}, nv12[sa*3/2]{};
+    for (FrameHeader in : {FrameHeader{w,h}, FrameHeader{}}) {
+        const auto* pixels = in.width ? input : nullptr;
+        make_nv12(nv12, sw, sh, sw, in, pixels);
+        make_yuy2(scaled, sw, sh, in, pixels, scratch);
+        for (unsigned y = 0; y < sh; ++y) {
+            for (unsigned x = 0; x < sw; x += 2) {
+                unsigned n = y*sw+x, c = sa+y/2*sw+x;
+                if (scaled[2*n] != nv12[n] || scaled[2*n+1] != nv12[c] ||
+                    scaled[2*n+2] != nv12[n+1] || scaled[2*n+3] != nv12[c+1]) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool check_xrgb() {
+    std::vector<uint8_t> scratch;
+    const uint8_t input[] = {16,235,80,100,16,235,80,100,128,90,128,200};
+    uint8_t out[32]{};
+    make_xrgb(out, 4, 2, {4,2}, input, scratch);
+    const uint8_t expected[] = {0,0,0,255,255,255,255,255,0,44,204,255,17,68,227,255};
+    if (!scratch.empty() || memcmp(out, expected, sizeof(expected)) ||
+        memcmp(out+16, expected, sizeof(expected))) return false;
+    uint8_t scaled[8*8*4]{};
+    make_xrgb(scaled, 8, 8, {4,2}, input, scratch);
+    if (scaled[0] || scaled[1] || scaled[2] || scaled[3] != 255) return false;
+    const auto* bottom = scaled+7*8*4;
+    if (bottom[0] || bottom[1] || bottom[2] || bottom[3] != 255) return false;
+    make_xrgb(scaled, 8, 8, {}, nullptr, scratch);
+    for (unsigned i = 0; i < sizeof(scaled); i += 4) {
+        if (scaled[i] || scaled[i+1] || scaled[i+2] || scaled[i+3] != 255) return false;
+    }
+    return true;
+}
+
 extern "C" int frame_test() {
+    if (!check_yuy2()) return 7;
+    if (!check_xrgb()) return 8;
     // Portrait source kept intact in a landscape stream, with neutral black margins.
     uint8_t src[] = {64,64,64,64,64,64,64,64,90,90,200,200};
     uint8_t out[8*4*3/2]{};
@@ -192,7 +246,8 @@ extern "C" int frame_test() {
 using Microsoft::WRL::ComPtr;
 
 #define SOURCE_CHECK(expr) do { HRESULT hr = (expr); if (FAILED(hr)) return hr; } while (0)
-static HRESULT check_source() {
+static HRESULT check_source(unsigned format) {
+    const bool yuy2 = format == 1, rgb = format == 2;
     HMODULE module = LoadLibraryW(L"vcam-output\\VCamSampleSource.dll");
     if (!module) return HRESULT_FROM_WIN32(GetLastError());
     // Keep the DLL loaded until process exit; Media Foundation may retain COM objects.
@@ -215,7 +270,29 @@ static HRESULT check_source() {
     SOURCE_CHECK(sd->GetMediaTypeHandler(&handler));
     DWORD count = 0;
     SOURCE_CHECK(handler->GetMediaTypeCount(&count));
-    if (count != 18) return E_FAIL;
+    if (count != 54) return E_FAIL;
+    ComPtr<IMFMediaType> current;
+    SOURCE_CHECK(handler->GetCurrentMediaType(&current));
+    GUID subtype{};
+    SOURCE_CHECK(current->GetGUID(MF_MT_SUBTYPE, &subtype));
+    if (subtype != MFVideoFormat_NV12) return E_FAIL;
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IMFMediaType> type;
+        SOURCE_CHECK(handler->GetMediaTypeByIndex(i, &type));
+        SOURCE_CHECK(type->GetGUID(MF_MT_SUBTYPE, &subtype));
+        const bool packed = i >= 18 && i < 36, rgbType = i >= 36;
+        if (subtype != (rgbType ? MFVideoFormat_RGB32 : (packed ? MFVideoFormat_YUY2 : MFVideoFormat_NV12))) return E_FAIL;
+        UINT32 width, height, stride, size;
+        SOURCE_CHECK(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height));
+        SOURCE_CHECK(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride));
+        SOURCE_CHECK(type->GetUINT32(MF_MT_SAMPLE_SIZE, &size));
+        if (stride != width*(rgbType ? 4 : (packed ? 2 : 1)) || size != width*height*(rgbType ? 8 : (packed ? 4 : 3))/2) return E_FAIL;
+    }
+    if (format) {
+        ComPtr<IMFMediaType> type;
+        SOURCE_CHECK(handler->GetMediaTypeByIndex(18*format, &type));
+        SOURCE_CHECK(handler->SetCurrentMediaType(type.Get()));
+    }
     // Default output remains 1920x1080/30 regardless of the input dimensions.
     SOURCE_CHECK(pd->SelectStream(0));
     PROPVARIANT start{};
@@ -238,6 +315,8 @@ static HRESULT check_source() {
         FrameHeader{640,480},FrameHeader{480,640},FrameHeader{1920,1080}}) {
         std::vector<uint8_t> input(h.width*h.height*3/2, 128);
         memset(input.data(), 80, h.width*h.height);
+        memset(input.data()+h.width*h.height, 90, h.width*h.height/4);
+        memset(input.data()+h.width*h.height*5/4, 200, h.width*h.height/4);
         frame_publish(input.data(), h.width, h.height);
         SOURCE_CHECK(stream->RequestSample(nullptr));
         evt.Reset();
@@ -254,12 +333,20 @@ static HRESULT check_source() {
         SOURCE_CHECK(sample->GetBufferByIndex(0, &buffer));
         DWORD len = 0;
         SOURCE_CHECK(buffer->GetCurrentLength(&len));
-        if (len != 1920*1080*3/2) return E_FAIL;
+        if (len != 1920*1080*(rgb ? 8 : (yuy2 ? 4 : 3))/2) return E_FAIL;
         BYTE* data = nullptr;
         SOURCE_CHECK(buffer->Lock(&data, nullptr, nullptr));
-        auto center = data[540*1920+960];
+        bool color;
+        if (rgb) {
+            const auto* center = data+4*(540*1920+960);
+            color = center[0] == 0 && center[1] == 44 && center[2] == 204 && center[3] == 255;
+        } else {
+            const auto center = data[(540*1920+960)*(yuy2 ? 2 : 1)];
+            const size_t chroma = yuy2 ? 2*(540*1920+960)+1 : 1920*1080+270*1920+960;
+            color = center == 80 && data[chroma] == 90 && data[chroma+(yuy2 ? 2 : 1)] == 200;
+        }
         SOURCE_CHECK(buffer->Unlock());
-        if (center != 80 || frame_transport() != (++index <= 5 ? 2 : 1)) return E_FAIL;
+        if (!color || frame_transport() != (++index <= 5 ? 2 : 1)) return E_FAIL;
     }
     frame_clear();
     SOURCE_CHECK(source->Stop());
@@ -271,7 +358,9 @@ extern "C" int frame_source_test() {
     if (FAILED(hr)) return hr;
     hr = MFStartup(MF_VERSION);
     if (SUCCEEDED(hr)) {
-        hr = check_source();
+        hr = check_source(0);
+        if (SUCCEEDED(hr)) hr = check_source(1);
+        if (SUCCEEDED(hr)) hr = check_source(2);
         MFShutdown();
     }
     CoUninitialize();

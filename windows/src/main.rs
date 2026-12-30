@@ -503,7 +503,7 @@ mod tests {
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
     #[test]
-    fn broker_nv12() {
+    fn broker_video_formats() {
         assert_eq!(unsafe { frame_test() }, 0);
         let hr = unsafe { frame_source_test() };
         assert_eq!(hr, 0, "virtual camera source error 0x{hr:08X}");

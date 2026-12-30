@@ -21,7 +21,8 @@ shutil.copyfile(root / "frame_ipc.h", sample / "frame_ipc.h")
 replace("MediaStream.cpp", '#include "MediaSource.h"', '#include "MediaSource.h"\n#include "frame_ipc.h"')
 replace("MediaStream.h", "FrameGenerator _generator;", """UINT32 _width = 1920, _height = 1080;
     LONGLONG _duration = 333333, _next = 0;
-    FrameReader _reader;""")
+    FrameReader _reader;
+    std::vector<uint8_t> _conversionScratch;""")
 replace("MediaStream.h", "#pragma once", "#pragma once\n#include <vector>\n#include \"frame_ipc.h\"")
 method("MediaStream.cpp", "HRESULT MediaStream::Initialize", "HRESULT MediaStream::Start", r'''HRESULT MediaStream::Initialize(IMFMediaSource* source, int index)
 {
@@ -36,25 +37,32 @@ method("MediaStream.cpp", "HRESULT MediaStream::Initialize", "HRESULT MediaStrea
     const UINT32 sizes[][2] = {{1920,1080},{1280,720},{640,480},{1080,1920},{720,1280},{480,640}};
     std::vector<wil::com_ptr_nothrow<IMFMediaType>> types;
     std::vector<IMFMediaType*> raw;
-    for (const auto& size : sizes) {
-        for (UINT32 fps : {30u,60u,15u}) {
-            wil::com_ptr_nothrow<IMFMediaType> type;
-            RETURN_IF_FAILED(MFCreateMediaType(&type));
-            RETURN_IF_FAILED(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-            RETURN_IF_FAILED(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_DEFAULT_STRIDE, size[0]));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_SAMPLE_SIZE, size[0]*size[1]*3/2));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_AVG_BITRATE, size[0]*size[1]*12*fps));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709));
-            RETURN_IF_FAILED(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
-            RETURN_IF_FAILED(MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, size[0], size[1]));
-            RETURN_IF_FAILED(MFSetAttributeRatio(type.get(), MF_MT_FRAME_RATE, fps, 1));
-            RETURN_IF_FAILED(MFSetAttributeRatio(type.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
-            raw.push_back(type.get());
-            types.push_back(std::move(type));
+    for (const GUID& format : {MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoFormat_RGB32}) {
+        const bool rgb = format == MFVideoFormat_RGB32;
+        const bool yuy2 = format == MFVideoFormat_YUY2;
+        const UINT32 bits = rgb ? 32 : (yuy2 ? 16 : 12);
+        for (const auto& size : sizes) {
+            for (UINT32 fps : {30u,60u,15u}) {
+                wil::com_ptr_nothrow<IMFMediaType> type;
+                RETURN_IF_FAILED(MFCreateMediaType(&type));
+                RETURN_IF_FAILED(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+                RETURN_IF_FAILED(type->SetGUID(MF_MT_SUBTYPE, format));
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE));
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE));
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_DEFAULT_STRIDE, size[0]*(rgb ? 4 : (yuy2 ? 2 : 1))));
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_SAMPLE_SIZE, size[0]*size[1]*bits/8));
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_AVG_BITRATE, size[0]*size[1]*bits*fps));
+                if (!rgb) {
+                    RETURN_IF_FAILED(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709));
+                }
+                RETURN_IF_FAILED(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, rgb ? MFNominalRange_0_255 : MFNominalRange_16_235));
+                RETURN_IF_FAILED(MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, size[0], size[1]));
+                RETURN_IF_FAILED(MFSetAttributeRatio(type.get(), MF_MT_FRAME_RATE, fps, 1));
+                RETURN_IF_FAILED(MFSetAttributeRatio(type.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
+                raw.push_back(type.get());
+                types.push_back(std::move(type));
+            }
         }
     }
     RETURN_IF_FAILED(MFCreateStreamDescriptor(_index, DWORD(raw.size()), raw.data(), &_descriptor));
@@ -68,7 +76,7 @@ method("MediaStream.cpp", "HRESULT MediaStream::Start", "HRESULT MediaStream::St
     RETURN_HR_IF(MF_E_SHUTDOWN, !_queue);
     if (type) {
         RETURN_IF_FAILED(type->GetGUID(MF_MT_SUBTYPE, &_format));
-        RETURN_HR_IF(MF_E_INVALIDMEDIATYPE, _format != MFVideoFormat_NV12);
+        RETURN_HR_IF(MF_E_INVALIDMEDIATYPE, _format != MFVideoFormat_NV12 && _format != MFVideoFormat_YUY2 && _format != MFVideoFormat_RGB32);
         RETURN_IF_FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &_width, &_height));
         RETURN_HR_IF(MF_E_INVALIDMEDIATYPE, !valid_frame({_width,_height}));
         UINT32 num=0, den=0;
@@ -110,13 +118,21 @@ method("MediaStream.cpp", "STDMETHODIMP MediaStream::RequestSample", "// IMFMedi
     wil::com_ptr_nothrow<IMFSample> sample;
     wil::com_ptr_nothrow<IMFMediaBuffer> buffer;
     RETURN_IF_FAILED(MFCreateSample(&sample));
-    DWORD size = _width*_height*3/2;
+    const bool yuy2 = _format == MFVideoFormat_YUY2;
+    const bool rgb = _format == MFVideoFormat_RGB32;
+    DWORD size = _width*_height*(rgb ? 8 : (yuy2 ? 4 : 3))/2;
     RETURN_IF_FAILED(MFCreateMemoryBuffer(size, &buffer));
     BYTE* out = nullptr;
     RETURN_IF_FAILED(buffer->Lock(&out, nullptr, nullptr));
     FrameHeader h{};
     const uint8_t* pixels = _reader.read(h);
-    make_nv12(out, _width, _height, _width, h, pixels);
+    if (rgb) {
+        make_xrgb(out, _width, _height, h, pixels, _conversionScratch);
+    } else if (yuy2) {
+        make_yuy2(out, _width, _height, h, pixels, _conversionScratch);
+    } else {
+        make_nv12(out, _width, _height, _width, h, pixels);
+    }
     RETURN_IF_FAILED(buffer->Unlock());
     RETURN_IF_FAILED(buffer->SetCurrentLength(size));
     RETURN_IF_FAILED(sample->AddBuffer(buffer.get()));

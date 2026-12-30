@@ -277,3 +277,73 @@ inline void make_nv12(uint8_t* out, unsigned w, unsigned h, unsigned stride,
     scale_plane(pixels+area, in.width/2, in.height/2, uv, dw/2, dh/2, stride, 2);
     scale_plane(pixels+area+area/4, in.width/2, in.height/2, uv+1, dw/2, dh/2, stride, 2);
 }
+
+inline void make_yuy2(uint8_t* out, unsigned w, unsigned h, FrameHeader in,
+    const uint8_t* pixels, std::vector<uint8_t>& scratch) {
+    const size_t area = size_t(w)*h;
+    const bool direct = pixels && valid_frame(in) && in.width == w && in.height == h;
+    if (!direct) {
+        scratch.resize(area*3/2);
+        make_nv12(scratch.data(), w, h, w, in, pixels);
+        pixels = scratch.data();
+    }
+    for (unsigned y = 0; y < h; ++y) {
+        const auto* luma = pixels + size_t(y)*w;
+        const auto* u = pixels + area + size_t(y/2)*(direct ? w/2 : w);
+        const auto* v = direct ? u + area/4 : u + 1;
+        auto* dst = out + size_t(y)*w*2;
+        unsigned x = 0;
+#if defined(_M_X64)
+        for (; x+16 <= w; x += 16) {
+            auto yy = _mm_loadu_si128(reinterpret_cast<const __m128i*>(luma+x));
+            auto uv = direct
+                ? _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(u+x/2)),
+                                   _mm_loadl_epi64(reinterpret_cast<const __m128i*>(v+x/2)))
+                : _mm_loadu_si128(reinterpret_cast<const __m128i*>(u+x));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+2*x), _mm_unpacklo_epi8(yy,uv));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+2*x+16), _mm_unpackhi_epi8(yy,uv));
+        }
+#endif
+        for (; x < w; x += 2) {
+            unsigned c = direct ? x/2 : x;
+            dst[2*x] = luma[x];
+            dst[2*x+1] = u[c];
+            dst[2*x+2] = luma[x+1];
+            dst[2*x+3] = v[c];
+        }
+    }
+}
+
+inline uint8_t rgb_channel(int value) {
+    return uint8_t((std::max)(0, (std::min)(255, (value+128)>>8)));
+}
+
+inline void make_xrgb(uint8_t* out, unsigned w, unsigned h, FrameHeader in,
+    const uint8_t* pixels, std::vector<uint8_t>& scratch) {
+    const size_t area = size_t(w)*h;
+    const bool direct = pixels && valid_frame(in) && in.width == w && in.height == h;
+    if (!direct) {
+        scratch.resize(area*3/2);
+        make_nv12(scratch.data(), w, h, w, in, pixels);
+        pixels = scratch.data();
+    }
+    for (unsigned y = 0; y < h; ++y) {
+        const auto* luma = pixels + size_t(y)*w;
+        const auto* u = pixels + area + size_t(y/2)*(direct ? w/2 : w);
+        const auto* v = direct ? u + area/4 : u + 1;
+        auto* dst = out + size_t(y)*w*4;
+        for (unsigned x = 0; x < w; x += 2) {
+            unsigned c = direct ? x/2 : x;
+            int cb = int(u[c])-128, cr = int(v[c])-128;
+            int blue = 541*cb, green = -55*cb-136*cr, red = 459*cr;
+            for (unsigned i = 0; i < 2; ++i) {
+                int yy = 298*(int(luma[x+i])-16);
+                auto* pixel = dst+4*(x+i);
+                pixel[0] = rgb_channel(yy+blue);
+                pixel[1] = rgb_channel(yy+green);
+                pixel[2] = rgb_channel(yy+red);
+                pixel[3] = 255;
+            }
+        }
+    }
+}
